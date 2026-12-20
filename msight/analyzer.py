@@ -1124,16 +1124,18 @@ def build_ui_payload(bundle: TraceBundle, analysis: dict[str, Any], max_timeline
         kind = str(al.get("kind", "empty"))
         mode = str(al.get("mode", "shared"))
         gpu_addr = int(al.get("gpu_addr", 0))
+        preexisting = bool(al.get("preexisting", False))
+        label = str(al.get("label") or "")
 
         if kind == "accel_struct":
             mcat = "Accel Structure"
         elif kind == "heap":
             mcat = "MTLHeap Arena"
-        elif mb >= 32.0:
+        elif mb >= 16.0 or (preexisting and mb >= 4.0) or "weight" in label.lower():
             mcat = "Weights / Large"
-        elif freed and life_ms < span_ms * 0.35:
+        elif freed and life_ms < span_ms * 0.55 and not preexisting:
             mcat = "Scratch / Transient"
-        elif mb >= 1.0:
+        elif mb >= 1.0 or "kv" in label.lower() or "cache" in label.lower():
             mcat = "KV / Medium"
         else:
             mcat = "Small / Fragmented"
@@ -1148,6 +1150,8 @@ def build_ui_payload(bundle: TraceBundle, analysis: dict[str, Any], max_timeline
             "mode": mode,
             "kind": kind,
             "cat": mcat,
+            "label": label,
+            "preexisting": preexisting,
             "start_ms": round(s_ms, 4),
             "end_ms": round(e_ms, 4),
             "lifetime_ms": round(life_ms, 4),

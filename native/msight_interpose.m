@@ -96,6 +96,7 @@ static os_unfair_lock g_write_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock g_swizzle_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock g_counter_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock g_gputrace_lock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock g_live_buf_lock = OS_UNFAIR_LOCK_INIT;
 
 static FILE *g_trace_fp = NULL;
 static char g_out_dir[1024] = {0};
@@ -121,6 +122,60 @@ static atomic_int_fast64_t g_live_buf_bytes = 0;
 static atomic_int_fast64_t g_live_buf_count = 0;
 static atomic_uint_fast64_t g_last_cb_gpu_end_ns = 0;
 static atomic_uint_fast64_t g_last_mem_sample_ns = 0;
+static atomic_bool g_resident_dumped = false;
+
+typedef struct LiveBufEntry {
+    uint64_t buf_id;
+    uint64_t gpu_addr;
+    uint64_t bytes;
+    uint64_t alloc_ns;
+    char mode[16];
+    char kind[24];
+    char label[64];
+    bool emitted;
+    struct LiveBufEntry *next;
+} LiveBufEntry;
+
+#define LIVE_BUF_BUCKETS 1024
+static LiveBufEntry *g_live_buckets[LIVE_BUF_BUCKETS] = {0};
+
+static void live_buf_insert(uint64_t buf_id, uint64_t gpu_addr, uint64_t bytes,
+                            const char *mode, const char *kind, const char *label, bool emitted) {
+    LiveBufEntry *e = (LiveBufEntry *)calloc(1, sizeof(LiveBufEntry));
+    if (!e) return;
+    e->buf_id = buf_id;
+    e->gpu_addr = gpu_addr;
+    e->bytes = bytes;
+    e->alloc_ns = now_ns();
+    snprintf(e->mode, sizeof(e->mode), "%s", mode ?: "shared");
+    snprintf(e->kind, sizeof(e->kind), "%s", kind ?: "empty");
+    if (label && label[0]) snprintf(e->label, sizeof(e->label), "%s", label);
+    e->emitted = emitted;
+
+    size_t b = (size_t)(buf_id % LIVE_BUF_BUCKETS);
+    os_unfair_lock_lock(&g_live_buf_lock);
+    e->next = g_live_buckets[b];
+    g_live_buckets[b] = e;
+    os_unfair_lock_unlock(&g_live_buf_lock);
+}
+
+static void live_buf_remove(uint64_t buf_id) {
+    size_t b = (size_t)(buf_id % LIVE_BUF_BUCKETS);
+    os_unfair_lock_lock(&g_live_buf_lock);
+    LiveBufEntry **pp = &g_live_buckets[b];
+    while (*pp) {
+        if ((*pp)->buf_id == buf_id) {
+            LiveBufEntry *dead = *pp;
+            *pp = dead->next;
+            free(dead);
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    os_unfair_lock_unlock(&g_live_buf_lock);
+}
+
+static void dump_preexisting_live_buffers(void);
 
 /* Programmatic Xcode .gputrace capture state */
 static int g_gputrace_skip_cbs = 0;
@@ -168,7 +223,13 @@ static inline bool is_capturing(void) {
     if (g_control_file[0] != '\0') {
         check_control_file_if_needed();
     }
-    return atomic_load_explicit(&g_capture_enabled, memory_order_relaxed);
+    bool en = atomic_load_explicit(&g_capture_enabled, memory_order_relaxed);
+    if (en && !atomic_load_explicit(&g_resident_dumped, memory_order_relaxed)) {
+        if (!atomic_exchange(&g_resident_dumped, true)) {
+            dump_preexisting_live_buffers();
+        }
+    }
+    return en;
 }
 
 static bool alloc_timestamp_pair(id<MTLDevice> dev,
@@ -225,6 +286,35 @@ static void write_raw_line(const char *line) {
         }
     }
     os_unfair_lock_unlock(&g_write_lock);
+}
+
+static void dump_preexisting_live_buffers(void) {
+    if (!atomic_load_explicit(&g_track_buffers, memory_order_relaxed)) return;
+    uint64_t snapTs = now_ns();
+    uint64_t devAlloc = g_primary_device ? (uint64_t)g_primary_device.currentAllocatedSize : 0;
+    int pid = (int)getpid();
+
+    os_unfair_lock_lock(&g_live_buf_lock);
+    os_unfair_lock_lock(&g_write_lock);
+    ensure_trace_file_locked();
+    if (g_trace_fp) {
+        for (size_t b = 0; b < LIVE_BUF_BUCKETS; b++) {
+            for (LiveBufEntry *e = g_live_buckets[b]; e; e = e->next) {
+                if (e->emitted) continue;
+                e->emitted = true;
+                fprintf(g_trace_fp,
+                        "{\"t\":\"alloc\",\"pid\":%d,\"tid\":0,\"buf_id\":%llu,\"gpu_addr\":%llu,"
+                        "\"ts_ns\":%llu,\"bytes\":%llu,\"mode\":\"%s\",\"kind\":\"%s\","
+                        "\"preexisting\":true,\"dev_alloc_bytes\":%llu,\"label\":",
+                        pid, e->buf_id, e->gpu_addr, snapTs, e->bytes, e->mode, e->kind, devAlloc);
+                json_write_escaped(g_trace_fp, e->label[0] ? e->label : NULL);
+                fputs("}\n", g_trace_fp);
+            }
+        }
+        fflush(g_trace_fp);
+    }
+    os_unfair_lock_unlock(&g_write_lock);
+    os_unfair_lock_unlock(&g_live_buf_lock);
 }
 
 static void maybe_emit_mem_snapshot(id<MTLDevice> dev, bool force) {
@@ -329,6 +419,7 @@ static void gputrace_after_cb_commit(void) {
 
 @implementation MSightBufWatcher
 - (void)dealloc {
+    live_buf_remove(_bufId);
     atomic_fetch_sub_explicit(&g_live_buf_bytes, (int64_t)_bytes, memory_order_relaxed);
     atomic_fetch_sub_explicit(&g_live_buf_count, 1, memory_order_relaxed);
     if (atomic_load_explicit(&g_track_buffers, memory_order_relaxed) && is_capturing()) {
@@ -1143,7 +1234,6 @@ static void track_buffer_alloc(id<MTLDevice> dev, id bufObj, uint64_t bytes, MTL
     objc_setAssociatedObject(bufObj, &kMSightBufWatcherKey, w, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     if (!atomic_load_explicit(&g_track_buffers, memory_order_relaxed)) return;
-    if (!is_capturing()) return;
 
     const char *mode = "shared";
     MTLStorageMode sm = (opts & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift;
@@ -1155,13 +1245,29 @@ static void track_buffer_alloc(id<MTLDevice> dev, id bufObj, uint64_t bytes, MTL
     if ([bufObj respondsToSelector:@selector(gpuAddress)]) {
         gpuAddr = ((uint64_t(*)(id, SEL))(void *)objc_msgSend)(bufObj, @selector(gpuAddress));
     }
+    const char *lblStr = NULL;
+    if ([bufObj respondsToSelector:@selector(label)]) {
+        NSString *lbl = ((NSString *(*)(id, SEL))(void *)objc_msgSend)(bufObj, @selector(label));
+        if (lbl) lblStr = lbl.UTF8String;
+    }
+
+    bool capNow = is_capturing();
+    live_buf_insert(bufId, gpuAddr, bytes, mode, kind, lblStr, capNow);
+    if (!capNow) return;
+
     uint64_t devAlloc = dev ? (uint64_t)dev.currentAllocatedSize : 0;
-    char buf[384];
-    snprintf(buf, sizeof(buf),
-             "{\"t\":\"alloc\",\"pid\":%d,\"tid\":%llu,\"buf_id\":%llu,\"gpu_addr\":%llu,"
-             "\"ts_ns\":%llu,\"bytes\":%llu,\"mode\":\"%s\",\"kind\":\"%s\",\"dev_alloc_bytes\":%llu}",
-             (int)getpid(), current_tid(), bufId, gpuAddr, now_ns(), bytes, mode, kind, devAlloc);
-    write_raw_line(buf);
+    os_unfair_lock_lock(&g_write_lock);
+    ensure_trace_file_locked();
+    if (g_trace_fp) {
+        fprintf(g_trace_fp,
+                "{\"t\":\"alloc\",\"pid\":%d,\"tid\":%llu,\"buf_id\":%llu,\"gpu_addr\":%llu,"
+                "\"ts_ns\":%llu,\"bytes\":%llu,\"mode\":\"%s\",\"kind\":\"%s\","
+                "\"preexisting\":false,\"dev_alloc_bytes\":%llu,\"label\":",
+                (int)getpid(), current_tid(), bufId, gpuAddr, now_ns(), bytes, mode, kind, devAlloc);
+        json_write_escaped(g_trace_fp, lblStr);
+        fputs("}\n", g_trace_fp);
+    }
+    os_unfair_lock_unlock(&g_write_lock);
 }
 
 static id my_dev_newQueue(id self, SEL _cmd) {

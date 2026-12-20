@@ -1325,7 +1325,9 @@ function drawMem3D() {
 
 function formatMemBlock(b) {
   const status = b.freed ? `FREED @ ${fmtMs(b.end_ms)} (life ${fmtMs(b.lifetime_ms)})` : `LIVE (retained through trace end)`;
-  return `[${b.cat}] Buffer #${b.id}  (${b.kind} · ${b.mode})\nGPU Virtual Address: ${b.gpu_addr_hex}  Size: ${b.mb.toFixed(3)} MB (${fmtInt(b.bytes)} B)\nAllocated @ ${fmtMs(b.start_ms)}  Status: ${status}`;
+  const tag = b.preexisting ? " · resident before capture" : "";
+  const lbl = b.label ? ` "${b.label}"` : "";
+  return `[${b.cat}] Buffer #${b.id}${lbl}  (${b.kind} · ${b.mode}${tag})\nGPU Virtual Address: ${b.gpu_addr_hex}  Size: ${b.mb.toFixed(3)} MB (${fmtInt(b.bytes)} B)\nAllocated @ ${fmtMs(b.start_ms)}  Status: ${status}`;
 }
 
 function bindMem3DControls() {

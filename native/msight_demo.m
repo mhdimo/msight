@@ -88,11 +88,21 @@ int main(int argc, const char **argv) {
 
         uint32_t K = 2048;
         uint32_t M = 2048;
+        /* Realistic LLM memory layout: Weight tensor (32 MB), MTLHeap arena (8 MB), KV cache (4 MB), activations */
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.size = 8 * 1024 * 1024;
+        hd.storageMode = MTLStorageModeShared;
+        id<MTLHeap> kvHeap = [dev newHeapWithDescriptor:hd];
+        kvHeap.label = @"kv_cache_heap";
+
+        id<MTLBuffer> bufW = [dev newBufferWithLength:(size_t)M * K * 2 * sizeof(float) options:MTLResourceStorageModeShared];
+        bufW.label = @"layer_weights_fp32";
+        id<MTLBuffer> bufKV = [dev newBufferWithLength:4 * 1024 * 1024 options:MTLResourceStorageModeShared];
+        bufKV.label = @"kv_cache_blocks";
         id<MTLBuffer> bufX = [dev newBufferWithLength:K * sizeof(float) options:MTLResourceStorageModeShared];
+        bufX.label = @"hidden_state";
         id<MTLBuffer> bufNorm = [dev newBufferWithLength:K * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufW = [dev newBufferWithLength:(size_t)M * K * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufY = [dev newBufferWithLength:M * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufKV = [dev newBufferWithLength:M * sizeof(float) options:MTLResourceStorageModeShared];
 
         float *px = (float *)bufX.contents;
         for (uint32_t i = 0; i < K; i++) px[i] = 0.01f * (float)(i % 31);
@@ -101,39 +111,45 @@ int main(int argc, const char **argv) {
         MTLSize tg = MTLSizeMake(256, 1, 1);
 
         if (!pipelined) {
-            /* Naive / unfused / host-synced decode loop (models CPU starvation + unfused ops) */
+            /* Naive / unfused / host-synced decode loop with per-step transient scratch alloc churn */
             for (int s = 0; s < steps; s++) {
                 usleep(1200); /* 1.2 ms host scheduler overhead between decode steps */
-                for (int layer = 0; layer < 4; layer++) {
-                    id<MTLCommandBuffer> cb = [q commandBuffer];
-                    cb.label = [NSString stringWithFormat:@"naive_step_%d_layer_%d", s, layer];
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                @autoreleasepool {
+                    id<MTLBuffer> scratch = [dev newBufferWithLength:512 * 1024 options:MTLResourceStorageModeShared];
+                    scratch.label = @"step_scratch_tmp";
+                    for (int layer = 0; layer < 4; layer++) {
+                        id<MTLCommandBuffer> cb = [q commandBuffer];
+                        cb.label = [NSString stringWithFormat:@"naive_step_%d_layer_%d", s, layer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
-                    [enc setComputePipelineState:psoNorm];
-                    [enc setBuffer:bufX offset:0 atIndex:0];
-                    [enc setBuffer:bufNorm offset:0 atIndex:1];
-                    [enc setBytes:&K length:sizeof(K) atIndex:2];
-                    [enc dispatchThreads:MTLSizeMake(K, 1, 1) threadsPerThreadgroup:tg];
+                        [enc setComputePipelineState:psoNorm];
+                        [enc setBuffer:bufX offset:0 atIndex:0];
+                        [enc setBuffer:bufNorm offset:0 atIndex:1];
+                        [enc setBytes:&K length:sizeof(K) atIndex:2];
+                        [enc dispatchThreads:MTLSizeMake(K, 1, 1) threadsPerThreadgroup:tg];
 
-                    [enc setComputePipelineState:psoQmv];
-                    [enc setBuffer:bufNorm offset:0 atIndex:0];
-                    [enc setBuffer:bufW offset:0 atIndex:1];
-                    [enc setBuffer:bufY offset:0 atIndex:2];
-                    [enc setBytes:&K length:sizeof(K) atIndex:3];
-                    [enc dispatchThreads:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:tg];
+                        [enc setComputePipelineState:psoQmv];
+                        [enc setBuffer:bufNorm offset:0 atIndex:0];
+                        [enc setBuffer:bufW offset:0 atIndex:1];
+                        [enc setBuffer:bufY offset:0 atIndex:2];
+                        [enc setBytes:&K length:sizeof(K) atIndex:3];
+                        [enc dispatchThreads:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:tg];
 
-                    [enc setComputePipelineState:psoSilu];
-                    [enc setBuffer:bufY offset:0 atIndex:0];
-                    [enc dispatchThreads:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:tg];
+                        [enc setComputePipelineState:psoSilu];
+                        [enc setBuffer:bufY offset:0 atIndex:0];
+                        [enc dispatchThreads:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:tg];
 
-                    [enc setComputePipelineState:psoCopy];
-                    [enc setBuffer:bufY offset:0 atIndex:0];
-                    [enc setBuffer:bufKV offset:0 atIndex:1];
-                    [enc dispatchThreads:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:tg];
+                        [enc setComputePipelineState:psoCopy];
+                        [enc setBuffer:bufY offset:0 atIndex:0];
+                        [enc setBuffer:scratch offset:0 atIndex:1];
+                        [enc dispatchThreads:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:tg];
 
-                    [enc endEncoding];
-                    [cb commit];
-                    [cb waitUntilCompleted];
+                        [enc endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                    }
+                    (void)kvHeap;
+                    (void)bufKV;
                 }
             }
         } else {
