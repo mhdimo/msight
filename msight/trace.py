@@ -28,6 +28,8 @@ class TraceBundle:
     ranges: list[dict[str, Any]] = field(default_factory=list)
     marks: list[dict[str, Any]] = field(default_factory=list)
     tokens: list[dict[str, Any]] = field(default_factory=list)
+    stats: list[dict[str, Any]] = field(default_factory=list)
+    shader_sources: dict[str, str] = field(default_factory=dict)
     t0_ns: int = 0
     t_end_ns: int = 0
 
@@ -68,6 +70,7 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
     bundle_name = name or os.path.basename(os.path.normpath(path))
     bundle = TraceBundle(path=os.path.abspath(path), name=bundle_name)
     sym_tables: dict[int, dict[int, str]] = {}
+    src_records: list[tuple[int, int, str]] = []
     sync_events: list[dict[str, Any]] = []
 
     for fp in files:
@@ -84,6 +87,12 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
                 if t == "sym":
                     pid = int(rec.get("pid", 0))
                     sym_tables.setdefault(pid, {})[int(rec.get("id", 0))] = str(rec.get("k") or "unknown")
+                elif t == "src":
+                    code = rec.get("code")
+                    if isinstance(code, str) and code:
+                        src_records.append((int(rec.get("pid", 0)), int(rec.get("id", 0)), code))
+                elif t == "stats":
+                    bundle.stats.append(rec)
                 elif t == "meta":
                     bundle.metas.append(rec)
                 elif t == "cb":
@@ -143,6 +152,10 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
                 k = d.get("k")
                 if isinstance(k, int):
                     d["k"] = pid_syms.get(k, f"sym_{k}")
+        for pid, sid, code in src_records:
+            kname = sym_tables.get(pid, {}).get(sid)
+            if kname and kname not in bundle.shader_sources:
+                bundle.shader_sources[kname] = code
 
     bundle.tokens.sort(key=lambda tk: tk.get("ts_ns", 0))
 

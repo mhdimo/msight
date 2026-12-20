@@ -84,25 +84,28 @@
       </div>
 
       <div id="dock-kernels" class="dock-body hidden">
-        <div class="table-scroll">
-          <table id="kernel-table" class="ns-table">
-            <thead>
-              <tr>
-                <th data-sort="name">Kernel</th>
-                <th data-sort="category">Category</th>
-                <th data-sort="calls" class="num">Dispatches</th>
-                <th data-sort="total_ms" class="num active-sort">Total (ms)</th>
-                <th data-sort="pct_gpu" class="num">Share</th>
-                <th data-sort="avg_us" class="num">Avg (µs)</th>
-                <th data-sort="p95_us" class="num">P95 (µs)</th>
-                <th data-sort="avg_threads" class="num">Avg Threads</th>
-                <th data-sort="simd_eff_pct" class="num">SIMD</th>
-                <th data-sort="est_occupancy_pct" class="num">Occ / Reg</th>
-                <th data-sort="est_bw_gbs" class="num">Est. BW (GB/s)</th>
-              </tr>
-            </thead>
-            <tbody id="kernel-tbody"></tbody>
-          </table>
+        <div class="kernels-split">
+          <div class="table-scroll kernels-table-col">
+            <table id="kernel-table" class="ns-table">
+              <thead>
+                <tr>
+                  <th data-sort="name">Kernel</th>
+                  <th data-sort="category">Category</th>
+                  <th data-sort="calls" class="num">Dispatches</th>
+                  <th data-sort="total_ms" class="num active-sort">Total (ms)</th>
+                  <th data-sort="pct_gpu" class="num">Share</th>
+                  <th data-sort="avg_us" class="num">Avg (µs)</th>
+                  <th data-sort="p95_us" class="num">P95 (µs)</th>
+                  <th data-sort="avg_threads" class="num">Avg Threads</th>
+                  <th data-sort="simd_eff_pct" class="num">SIMD</th>
+                  <th data-sort="est_occupancy_pct" class="num">Occ / Reg</th>
+                  <th data-sort="est_bw_gbs" class="num">Est. BW (GB/s)</th>
+                </tr>
+              </thead>
+              <tbody id="kernel-tbody"></tbody>
+            </table>
+          </div>
+          <aside id="kernel-detail-panel" class="kernel-detail-panel hidden"></aside>
         </div>
       </div>
 

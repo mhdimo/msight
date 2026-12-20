@@ -17,6 +17,7 @@ from typing import Any
 
 from .analyzer import analyze_trace, diff_traces
 from .banner import print_banner, render_pipeline_bar
+from .check import run_correctness_check
 from .server import serve_ui
 from .telemetry import TELEMETRY_DYLIB, TelemetrySampler
 from .trace import export_perfetto, import_xctrace, load_trace
@@ -81,6 +82,21 @@ def cmd_build(args: argparse.Namespace) -> int:
     path = ensure_native_built(force=True)
     print(f"[msight] Built {path} and {TELEMETRY_DYLIB}")
     return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    dylib = ensure_native_built()
+    print("[msight check] Running P0 Metal measurement correctness & hardware self-validation...", file=sys.stderr)
+    all_ok, checks = run_correctness_check(dylib)
+    print("=" * 90)
+    print(" msight P0 Measurement Correctness & Self-Validation Report")
+    print("=" * 90)
+    for c in checks:
+        badge = "PASS" if c["ok"] else "FAIL"
+        print(f"  [{badge}] {c['name']:<52} — {c['detail']}")
+    print("=" * 90)
+    print("  Result:", "ALL CHECKS PASSED" if all_ok else "SOME CHECKS FAILED")
+    return 0 if all_ok else 1
 
 
 def cmd_record(args: argparse.Namespace) -> int:
@@ -290,6 +306,13 @@ def _print_summary(trace_path: str, top_k: int = 20, as_json: bool = False) -> i
     print(f"  Kernel Dispatches      : {ov['dispatch_count']:9d}      ({ov['dispatches_per_cb']:.1f} dispatches/CB, {ov['dispatches_per_sec']:.0f} disp/s)")
     print(f"  Submit->GPU Queue Lat  : {ov['queue_lat_avg_us']:9.1f} µs   (p95 {ov['queue_lat_p95_us']:.1f} µs)")
     print(f"  Sync Waits (CPU block) : {ov['sync_wait_count']:9d}      ({ov['sync_wait_total_ms']:.2f} ms total, avg {ov['sync_wait_avg_us']:.1f} µs)")
+    deps = res.get("dependencies") or {}
+    if deps:
+        print(f"  Queue Depth (in-flight): avg {deps['avg_queue_depth']:4.2f} | max {deps['max_queue_depth']:2d} CBs "
+              f"({deps['empty_queue_commits_pct']:.0f}% empty-queue commits · {deps['bottleneck_class']})")
+        if deps.get("event_signals") or deps.get("fence_updates"):
+            print(f"  GPU Sync Primitives    : MTLEvent {deps['event_signals']} sig / {deps['event_waits']} wait | "
+                  f"MTLFence {deps['fence_updates']} upd / {deps['fence_waits']} wait")
     print(f"  Idle Bubbles (>20 µs)  : {ov['bubble_count']:9d}      (p50 {ov['bubble_p50_us']:.1f} µs, p95 {ov['bubble_p95_us']:.1f} µs, max {ov['bubble_max_us']:.1f} µs)")
     print(f"  Live Metal VRAM Peak   : {ov['peak_dev_alloc_mb']:9.1f} MB   (Process RSS peak: {ov['peak_rss_mb']:.1f} MB)")
     print(f"  Buffer Alloc / Free    : {ov['alloc_count']:5d} / {ov['free_count']:<5d} ({ov['alloc_mb']:.1f} MB alloc, {ov['free_mb']:.1f} MB freed, {ov['allocs_per_sec']:.0f} allocs/s)")
@@ -377,6 +400,14 @@ def _print_summary(trace_path: str, top_k: int = 20, as_json: bool = False) -> i
         tag = {"critical": "CRIT", "warning": "WARN", "info": "INFO"}.get(d["severity"], "INFO")
         print(f"  [{tag}] {d['title']}  —  {d['metric']}")
         print(f"         {d['detail']}")
+
+    health = res.get("health") or {}
+    if health:
+        cs_str = ", ".join(health.get("supported_counter_sets") or []) or "timestamp"
+        print(f"\n[7] Instrumentation Health & Provenance")
+        print(f"  Exposed MTLCounterSets : {cs_str}  (stage_boundary={health.get('supports_stage_boundary')}, dispatch_boundary={health.get('supports_dispatch_boundary')})")
+        print(f"  Clock Drift / Drops    : drift {health.get('clock_drift_us', 0):.2f} µs | dropped_nat={health.get('nat_dropped_samples', 0)} | counter_err={health.get('counter_alloc_failures', 0)} | MSL_sources={health.get('shader_sources_captured', 0)}")
+        print("  Metric Provenance      : GPU timing/Sync/QueueDepth=HW Measured · Occ/Reg=Compiler · BW/SIMD=Estimated")
 
     print("")
     return 0
@@ -792,6 +823,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("build", help="Compile native Metal interposer & telemetry libraries")
     sp.set_defaults(func=cmd_build)
+
+    sp = sub.add_parser("check", help="Run P0 measurement correctness & hardware self-validation suite on your GPU")
+    sp.set_defaults(func=cmd_check)
 
     sp = sub.add_parser("record", help="Profile a Metal process (or server) via DYLD interposition or xctrace")
     sp.add_argument("-o", "--output", required=True, help="Output trace directory (e.g. traces/vllm)")

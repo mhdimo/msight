@@ -5,7 +5,7 @@
 ██║╚██╔╝██║╚════██║██║██║   ██║██╔══██║   ██║
 ██║ ╚═╝ ██║███████║██║╚██████╔╝██║  ██║   ██║
 ╚═╝     ╚═╝╚══════╝╚═╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝
-Metal GPU Systems & Compute Profiler  v0.3.0
+Metal GPU Systems & Compute Profiler  v0.4.0
 ```
 
 # msight — Nsight-Style Metal GPU Systems & Compute Profiler
@@ -33,6 +33,14 @@ Compiles the native Metal interposer + built-in transformer-block Metal benchmar
 - **Hardware GPU Timestamps (`MTLCounterSampleBuffer` / `GPUTimestamp`)**:
   - **Timeline Mode (default, Nsight Systems style)**: Near-zero perturbation pass-level hardware timestamps + full command buffer & dispatch metadata.
   - **Per-Dispatch Mode (`--per-dispatch`, Nsight Compute style)**: Transparently isolates batched dispatches with hardware timestamps + `MTLFence` synchronization for exact nanosecond GPU duration per kernel.
+- **Dedicated `Kernel Details` View & Metric Provenance Badges (`v0.4.0`)**:
+  - Clicking any kernel in `Compute Kernels` opens an Nsight Compute-style inspector panel (`Overview`, `Launch & Occ`, `Shader Source`, `Guidance`) with explicit provenance tags (`HW Measured`, `Compiler`, `Estimated`, `xctrace`, `Unsupported`) on every metric.
+- **Runtime Metal Shader Source Capture (`v0.4.0`)**:
+  - Hooks `newLibraryWithSource:options:error:` and `MTLLibrary.newFunctionWithName:` so JIT-compiled Metal kernels (MLX, PyTorch MPS, custom shaders) display their exact MSL source code inside `Kernel Details → Shader Source`.
+- **CPU/GPU Dependency Graph, Queue Depth & `MTLEvent`/`MTLFence` Tracking (`v0.4.0`)**:
+  - Measures live in-flight GPU queue depth at every `commit`, empty-queue commit rate, `encodeSignalEvent:`/`encodeWaitForEvent:`, and `updateFence:`/`waitForFence:` to classify CPU-bound vs Sync-bound vs GPU-bound execution.
+- **P0 Measurement Correctness Self-Validation (`./bin/msight check`, `v0.4.0`)**:
+  - Runs an automated Metal hardware validation suite verifying clock-domain alignment & drift, `waitUntilCompleted` sync semantics, queue depth, `MTLEvent`/`MTLFence`, indirect dispatch readback, `MTLHeap` sub-allocations, MSL source capture, counter-set discovery, and zero dropped events.
 - **Compiler-Derived Kernel Occupancy & Register-Pressure Analysis (`v0.3.0`)**:
   - Reads `MTLComputePipelineState.maxTotalThreadsPerThreadgroup` vs Apple's 1024-thread hardware limit and 32 KB threadgroup SRAM limit to estimate static occupancy (`Occ%`), classify register pressure (`Low` / `Mod` / `High` / `Severe`), identify occupancy limiters (`Registers`, `Threadgroup Mem`, `Small TG`), and automatically flag hot register-spilling kernels.
 - **Full Kernel Launch Configuration & `MTLHeap` Sub-Allocations (`v0.3.0`)**:

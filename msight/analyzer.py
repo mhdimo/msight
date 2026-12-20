@@ -596,6 +596,37 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
         else:
             occupancy_limiter = "Balanced"
 
+        # Build per-kernel actionable recommendations (Nsight Compute Kernel Details view)
+        k_recs: list[str] = []
+        if max_tg_val <= 512:
+            k_recs.append(
+                f"High register pressure caps threads/TG at {max_tg_val}/1024 ({reg_occupancy_pct:.0f}% static occupancy). "
+                "Reduce live accumulators or unroll depth to raise SIMDgroup residency."
+            )
+        if tg_mem_val > 12288:
+            k_recs.append(
+                f"Uses {tg_mem_val:,} B threadgroup SRAM (32 KB Apple GPU core limit -> {tg_mem_occupancy_pct:.0f}% concurrency cap). "
+                "Shrink shared-memory tiles or use simdgroup_matrix/shuffle to allow more concurrent TGs."
+            )
+        if ks["exact_calls"] > 0 and avg_us < 20.0:
+            k_recs.append(
+                f"Micro-kernel ({avg_us:.1f} µs avg across {calls} launches): command-encoding & launch latency dominates. "
+                "Fuse with adjacent norm/elementwise/activation pass."
+            )
+        simd_eff_pct_val = 100.0 * ks["simd_eff_sum"] / calls if calls else 0.0
+        if simd_eff_pct_val < 75.0:
+            k_recs.append(
+                f"Sub-optimal SIMD lane fill ({simd_eff_pct_val:.0f}% of 32-lane SIMDgroup). "
+                "Pad threadgroup size to a multiple of 32 threads."
+            )
+        if bw_eff_pct is not None and bw_eff_pct >= 55.0:
+            k_recs.append(
+                f"Estimated {est_bw_gbs:.1f} GB/s ({bw_eff_pct:.0f}% of {peak_bw_gbs:.0f} GB/s ceiling) — memory-bandwidth limited. "
+                "Focus on weight quantization, kernel fusion, or higher batch reuse."
+            )
+        if not k_recs:
+            k_recs.append("Launch geometry and compiler limits look healthy. Capture with `--gputrace` for Xcode AGX ALU/cache counters.")
+
         kernels_out.append({
             "name": ks["name"],
             "category": ks["category"],
@@ -618,7 +649,7 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
             "launch_tg_fill_pct": round(launch_tg_fill_pct, 1),
             "reg_pressure": reg_pressure,
             "occupancy_limiter": occupancy_limiter,
-            "simd_eff_pct": 100.0 * ks["simd_eff_sum"] / calls if calls else 0.0,
+            "simd_eff_pct": simd_eff_pct_val,
             "avg_bound_mb": avg_bytes / (1024 * 1024),
             "est_bw_gbs": est_bw_gbs,
             "bw_eff_pct": bw_eff_pct,
@@ -630,6 +661,17 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
             "indirect_calls": ks["indirect_calls"],
             "sample_grid": ks["sample_grid"],
             "sample_tg": ks["sample_tg"],
+            "shader_source": bundle.shader_sources.get(ks["name"]),
+            "recommendations": k_recs,
+            "provenance": {
+                "timing": "measured" if (ks["exact_calls"] == calls and calls > 0) else "estimated",
+                "launch_config": "measured",
+                "occupancy": "compiler",
+                "register_pressure": "compiler",
+                "simd_eff": "estimated",
+                "bandwidth": "estimated",
+                "cache_stalls": "xctrace" if bundle.hw_counters else "unsupported",
+            },
         })
     kernels_out.sort(key=lambda r: (r["total_ms"], r["calls"]), reverse=True)
 
@@ -718,6 +760,105 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
     hw_counter_summary.sort(key=_hw_priority)
 
     heap_suballoc_count = sum(1 for a in bundle.allocs if a.get("kind") == "heap_buf")
+
+    # CPU/GPU Dependency, Queue Depth & Event/Fence Synchronization Analytics
+    q_depths = [
+        int(cb["inflight_at_commit"])
+        for cb in bundle.command_buffers
+        if "inflight_at_commit" in cb and int(cb["inflight_at_commit"]) >= 0
+    ]
+    avg_queue_depth = (sum(q_depths) / len(q_depths)) if q_depths else 0.0
+    max_queue_depth = max(q_depths) if q_depths else 0
+    empty_queue_commits = sum(1 for d in q_depths if d == 0)
+    empty_queue_commits_pct = (100.0 * empty_queue_commits / len(q_depths)) if q_depths else 0.0
+
+    event_signals = 0
+    event_waits = 0
+    for cb in bundle.command_buffers:
+        for ev in cb.get("events") or ():
+            if ev.get("op") == "signal":
+                event_signals += 1
+            elif ev.get("op") == "wait":
+                event_waits += 1
+
+    fence_updates = 0
+    fence_waits = 0
+    for enc in bundle.encoders:
+        for fo in enc.get("fences") or ():
+            if fo.get("op") == "update":
+                fence_updates += 1
+            elif fo.get("op") == "wait":
+                fence_waits += 1
+
+    idle_pct_val = max(0.0, 100.0 - gpu_util_span_pct)
+    sync_frac = (total_wait_ns / max(1, gpu_span_ns)) if gpu_span_ns > 0 else 0.0
+    if idle_pct_val < 15.0:
+        bottleneck_class = "GPU-Bound (Well Pipelined)"
+    elif sync_frac >= 0.35 and sync_cb_count >= 4:
+        bottleneck_class = "Sync-Bound (Host waitUntilCompleted)"
+    elif cpu_starved_ns >= driver_gap_ns:
+        bottleneck_class = "CPU-Bound (Host Submission Starved)"
+    else:
+        bottleneck_class = "Driver / Queue-Latency Bound"
+
+    dependencies = {
+        "bottleneck_class": bottleneck_class,
+        "avg_queue_depth": round(avg_queue_depth, 2),
+        "max_queue_depth": max_queue_depth,
+        "empty_queue_commits": empty_queue_commits,
+        "empty_queue_commits_pct": round(empty_queue_commits_pct, 1),
+        "event_signals": event_signals,
+        "event_waits": event_waits,
+        "fence_updates": fence_updates,
+        "fence_waits": fence_waits,
+        "sync_wait_count": sync_cb_count,
+        "sync_wait_total_ms": round(total_wait_ns / 1e6, 3),
+    }
+
+    # Instrumentation health & hardware capability discovery
+    counter_sets: list[str] = []
+    supports_stage = False
+    supports_dispatch = False
+    for m in bundle.metas:
+        for cs in m.get("counter_sets") or ():
+            if str(cs) not in counter_sets:
+                counter_sets.append(str(cs))
+        if m.get("supports_stage_boundary"):
+            supports_stage = True
+        if m.get("supports_dispatch_boundary"):
+            supports_dispatch = True
+
+    nat_dropped = sum(int(s.get("nat_dropped", 0)) for s in bundle.stats)
+    cnt_failures = sum(int(s.get("counter_alloc_failures", 0)) for s in bundle.stats)
+    drifts = [abs(int(s.get("clock_drift_ns", 0))) for s in bundle.stats if "clock_drift_ns" in s]
+    max_drift_us = (max(drifts) / 1e3) if drifts else 0.0
+
+    health = {
+        "supported_counter_sets": counter_sets,
+        "supports_stage_boundary": supports_stage,
+        "supports_dispatch_boundary": supports_dispatch,
+        "nat_dropped_samples": nat_dropped,
+        "counter_alloc_failures": cnt_failures,
+        "clock_drift_us": round(max_drift_us, 2),
+        "shader_sources_captured": len(bundle.shader_sources),
+        "stats_present": len(bundle.stats) > 0,
+    }
+
+    provenance = {
+        "gpu_timestamps": "measured" if bundle.has_hw_timestamps else "estimated",
+        "kernel_timing": "measured" if (total_dispatches > 0 and exact_timed_dispatches == total_dispatches) else "estimated",
+        "sync_waits": "measured",
+        "queue_depth": "measured",
+        "iokit_gpu_util": "measured" if dev_utils else "unsupported",
+        "cpu_stacks": "measured",
+        "memory_allocs": "measured",
+        "occupancy": "compiler",
+        "register_pressure": "compiler",
+        "simd_efficiency": "estimated",
+        "kernel_bandwidth": "estimated",
+        "hw_counters": "xctrace" if bundle.hw_counters else "unsupported",
+        "cache_stalls": "xctrace" if bundle.hw_counters else "unsupported",
+    }
 
     alloc_by_mode: dict[str, dict[str, int]] = defaultdict(lambda: {"count": 0, "bytes": 0})
     for a in bundle.allocs:
@@ -824,6 +965,9 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
         "native_cpu_hotspots": native_cpu_hotspots,
         "native_hotspots": native_hotspots,
         "hw_counters": hw_counter_summary,
+        "dependencies": dependencies,
+        "health": health,
+        "provenance": provenance,
         "diagnostics": diagnostics,
         "llm": llm_analysis,
     }
@@ -1471,6 +1615,8 @@ def build_ui_payload(bundle: TraceBundle, analysis: dict[str, Any], max_timeline
             "wait_s": ms(ws) if ws > 0 else None,
             "wait_e": ms(we) if we > 0 else None,
             "wait_kind": cb.get("wait_kind"),
+            "inflight": cb.get("inflight_at_commit"),
+            "events": cb.get("events"),
             "native_stack": cb.get("native_stack"),
         })
 
@@ -1552,6 +1698,7 @@ def build_ui_payload(bundle: TraceBundle, analysis: dict[str, Any], max_timeline
             "samplers": samplers_d,
             "args": args_d,
             "indirect": indirect_d,
+            "fences": enc.get("fences"),
             "kernels": disp_list,
         })
 

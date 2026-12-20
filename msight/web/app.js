@@ -29,6 +29,8 @@ let STATE = {
   viewStartMs: 0,
   viewEndMs: 1,
   highlightKernel: "",
+  selectedKernelName: null,
+  kdTab: "overview",
   categoryFilter: "",
   sortKey: "total_ms",
   sortAsc: false,
@@ -398,6 +400,127 @@ function renderBubbleStacks(p) {
   document.getElementById("stacks-table-wrap").innerHTML = html;
 }
 
+function provBadge(kind) {
+  const labels = {
+    measured: "HW Measured",
+    compiler: "Compiler",
+    estimated: "Estimated",
+    xctrace: "xctrace",
+    unsupported: "Unsupported",
+  };
+  const cls = labels[kind] ? kind : "unsupported";
+  return `<span class="prov-badge ${cls}">${labels[cls]}</span>`;
+}
+
+function renderKernelDetails(p) {
+  const panel = document.getElementById("kernel-detail-panel");
+  if (!panel) return;
+  if (!STATE.selectedKernelName || !p) {
+    panel.classList.add("hidden");
+    return;
+  }
+  const k = (p.analysis.kernels || []).find((x) => x.name === STATE.selectedKernelName);
+  if (!k) {
+    panel.classList.add("hidden");
+    return;
+  }
+  panel.classList.remove("hidden");
+  const pv = k.provenance || {};
+  const col = catColor(k.category, k.color);
+  const bwStr = k.est_bw_gbs !== null && k.est_bw_gbs !== undefined
+    ? `${k.est_bw_gbs.toFixed(1)} GB/s${k.bw_eff_pct != null ? ` (${k.bw_eff_pct.toFixed(0)}%)` : ""}`
+    : "n/a (use --per-dispatch)";
+
+  const tabs = [
+    { id: "overview", label: "Overview" },
+    { id: "launch", label: "Launch & Occ" },
+    { id: "source", label: k.shader_source ? "Shader Source ●" : "Shader Source" },
+    { id: "recs", label: `Guidance (${(k.recommendations || []).length})` },
+  ];
+
+  let bodyHtml = "";
+  if (STATE.kdTab === "overview") {
+    bodyHtml = `
+      <div class="kd-section-title">Execution Timing</div>
+      <div class="kv-row"><span>Total GPU Time ${provBadge(pv.timing || (k.exact ? "measured" : "estimated"))}</span><span class="kv-val">${k.total_ms.toFixed(3)} ms (${k.pct_gpu.toFixed(1)}%)</span></div>
+      <div class="kv-row"><span>Dispatches</span><span class="kv-val">${fmtInt(k.calls)}${k.indirect_calls ? ` (${k.indirect_calls} indirect)` : ""}</span></div>
+      <div class="kv-row"><span>Avg / P50 / P95 / Max</span><span class="kv-val">${k.avg_us.toFixed(1)} / ${k.p50_us.toFixed(1)} / ${k.p95_us.toFixed(1)} / ${k.max_us.toFixed(1)} µs</span></div>
+      <div class="kd-section-title">Memory &amp; Compute</div>
+      <div class="kv-row"><span>Classification</span><span class="kv-val">${esc(k.bound_type || "—")}</span></div>
+      <div class="kv-row"><span>Avg Bound Buffers ${provBadge("measured")}</span><span class="kv-val">${k.avg_bound_mb.toFixed(2)} MB</span></div>
+      <div class="kv-row"><span>Kernel Bandwidth ${provBadge(pv.bandwidth || "estimated")}</span><span class="kv-val">${bwStr}</span></div>
+      <div class="kv-row"><span>SIMD Lane Fill ${provBadge(pv.simd_eff || "estimated")}</span><span class="kv-val">${k.simd_eff_pct.toFixed(0)}%</span></div>
+      <div class="kv-row"><span>L1/L2 Cache &amp; Stalls ${provBadge(pv.cache_stalls || "unsupported")}</span><span class="kv-val">${pv.cache_stalls === "xctrace" ? "Imported via xctrace" : "Use --gputrace in Xcode"}</span></div>
+    `;
+  } else if (STATE.kdTab === "launch") {
+    const gridStr = k.sample_grid ? `[${k.sample_grid.join(" × ")}]` : "—";
+    const tgStr = k.sample_tg ? `[${k.sample_tg.join(" × ")}]` : "—";
+    bodyHtml = `
+      <div class="kd-section-title">Launch Configuration ${provBadge("measured")}</div>
+      <div class="kv-row"><span>Sample Grid</span><span class="kv-val">${gridStr}</span></div>
+      <div class="kv-row"><span>Sample Threadgroup</span><span class="kv-val">${tgStr} (avg ${fmtInt(k.avg_tg_size)} th)</span></div>
+      <div class="kv-row"><span>Avg Total Threads</span><span class="kv-val">${fmtInt(k.avg_threads)}</span></div>
+      <div class="kv-row"><span>Threadgroup SRAM</span><span class="kv-val">${fmtInt(k.tg_mem_bytes || 0)} B / 32,768 B</span></div>
+      <div class="kv-row"><span>Bindings (Args / Tex / Smp)</span><span class="kv-val">${k.args_max || 0} / ${k.texs_max || 0} / ${k.samplers_max || 0}</span></div>
+      <div class="kd-section-title">Occupancy &amp; Register Pressure ${provBadge("compiler")}</div>
+      <div class="kv-row"><span>Max Threads / TG</span><span class="kv-val">${k.max_tg || 1024} / 1024</span></div>
+      <div class="kv-row"><span>Register Pressure</span><span class="kv-val">${esc(k.reg_pressure || "Low")} (${k.reg_occupancy_pct ?? 100}% cap)</span></div>
+      <div class="kv-row"><span>TG SRAM Cap</span><span class="kv-val">${k.tg_mem_occupancy_pct ?? 100}%</span></div>
+      <div class="kv-row"><span>Static Occupancy Ceiling</span><span class="kv-val">${k.est_occupancy_pct ?? 100}%</span></div>
+      <div class="kv-row"><span>Primary Limiter</span><span class="kv-val">${esc(k.occupancy_limiter || "Balanced")}</span></div>
+      <div class="kv-row"><span>Launched TG Fill</span><span class="kv-val">${k.launch_tg_fill_pct ?? 100}% of max_tg</span></div>
+    `;
+  } else if (STATE.kdTab === "source") {
+    if (k.shader_source) {
+      bodyHtml = `
+        <div class="kd-section-title">Captured Metal Shader Source (MSL) ${provBadge("measured")}</div>
+        <pre class="kd-code">${esc(k.shader_source)}</pre>
+      `;
+    } else {
+      bodyHtml = `
+        <div class="kd-section-title">Metal Shader Source ${provBadge("unsupported")}</div>
+        <div class="mono-dim" style="line-height:1.5;padding:6px 0">
+          This kernel was loaded from a precompiled <code>.metallib</code> binary rather than runtime <code>newLibraryWithSource:</code> compilation, so MSL source text is not present in memory.<br/><br/>
+          Record with <code>--gputrace step.gputrace</code> and open it in Xcode Metal Debugger for per-line shader source &amp; AGX counter attribution.
+        </div>
+      `;
+    }
+  } else {
+    bodyHtml = `
+      <div class="kd-section-title">Optimization Guidance</div>
+      ${(k.recommendations || []).map((r) => `<div class="kd-rec-item">${esc(r)}</div>`).join("")}
+    `;
+  }
+
+  panel.innerHTML = `
+    <div class="kd-header">
+      <div>
+        <div class="kd-title">${esc(k.name)}</div>
+        <div class="kd-sub"><span class="swatch" style="background:${col}"></span>${esc(k.category)} · ${fmtInt(k.calls)} dispatches · ${k.pct_gpu.toFixed(1)}% GPU</div>
+      </div>
+      <button id="kd-close-btn" class="kd-close" title="Close Kernel Details">×</button>
+    </div>
+    <div class="kd-tabs">
+      ${tabs.map((t) => `<button class="kd-tab ${STATE.kdTab === t.id ? "active" : ""}" data-kdtab="${t.id}">${esc(t.label)}</button>`).join("")}
+    </div>
+    <div class="kd-body">${bodyHtml}</div>
+  `;
+
+  document.getElementById("kd-close-btn").addEventListener("click", () => {
+    STATE.selectedKernelName = null;
+    STATE.highlightKernel = "";
+    document.getElementById("tl-search").value = "";
+    renderKernelTable(p);
+    drawTimeline();
+  });
+  for (const btn of panel.querySelectorAll(".kd-tab")) {
+    btn.addEventListener("click", () => {
+      STATE.kdTab = btn.dataset.kdtab;
+      renderKernelDetails(p);
+    });
+  }
+}
+
 function renderKernelTable(p) {
   const q = (document.getElementById("kernel-filter").value || "").trim().toLowerCase();
   let rows = (p.analysis.kernels || []).filter((k) => {
@@ -444,12 +567,15 @@ function renderKernelTable(p) {
   for (const tr of tbody.querySelectorAll("tr[data-k]")) {
     tr.addEventListener("click", () => {
       const kname = tr.dataset.k;
-      STATE.highlightKernel = STATE.highlightKernel === kname ? "" : kname;
+      const toggledOff = STATE.highlightKernel === kname && STATE.selectedKernelName === kname;
+      STATE.highlightKernel = toggledOff ? "" : kname;
+      STATE.selectedKernelName = toggledOff ? null : kname;
       document.getElementById("tl-search").value = STATE.highlightKernel;
       renderKernelTable(p);
       drawTimeline();
     });
   }
+  renderKernelDetails(p);
 }
 
 /* ============================================================================
@@ -823,6 +949,7 @@ function formatItemSummary(hit) {
     if (d.args) cfgParts.push(`Args: ${d.args}`);
     if (d.texs) cfgParts.push(`Tex: ${d.texs}`);
     if (d.samplers) cfgParts.push(`Samplers: ${d.samplers}`);
+    if (d.fences && d.fences.length) cfgParts.push(`Fences: ${d.fences.length}`);
     const cfg = cfgParts.length ? `\nConfig: ${cfgParts.join("  ·  ")}` : "";
     const extra = d.n_disp > 1 ? `\nBatched (${d.n_disp}): ${(d.kernels || []).slice(0, 6).join(", ")}` : "";
     return `[${d.cat}] ${d.name}\nGPU Duration: ${fmtUs(d.dur_us)} (${d.exact ? "HW counter exact" : "pass"})  CB #${d.cb_id}${geom}${mb}${cfg}${extra}`;
@@ -830,8 +957,10 @@ function formatItemSummary(hit) {
   if (hit.kind === "cb") {
     const dur = (d.gpu_e - d.gpu_s) * 1000;
     const qLat = d.commit !== null ? (d.gpu_s - d.commit) * 1000 : 0;
+    const qd = d.inflight !== null && d.inflight !== undefined ? `  Queue Depth: ${d.inflight}` : "";
+    const ev = d.events && d.events.length ? `  MTLEvents: ${d.events.map((e) => `${e.op}#${e.ev_id}=${e.val}`).join(", ")}` : "";
     const ns = d.native_stack && d.native_stack.length ? `\nNative commit callsite: ${d.native_stack.slice(0, 3).join(" <- ")}` : "";
-    return `${d.mtl4 ? "[Metal 4] " : ""}CommandBuffer ${d.label} (PID ${d.pid}, Q#${d.qid})\nGPU: ${fmtUs(dur)}  Encoders: ${d.enc_count}  Dispatches: ${d.disp_count}  Queue Latency: ${fmtUs(qLat)}${ns}`;
+    return `${d.mtl4 ? "[Metal 4] " : ""}CommandBuffer ${d.label} (PID ${d.pid}, Q#${d.qid})\nGPU: ${fmtUs(dur)}  Encoders: ${d.enc_count}  Dispatches: ${d.disp_count}  Queue Latency: ${fmtUs(qLat)}${qd}${ev}${ns}`;
   }
   if (hit.kind === "bubble") {
     let stackStr = "";
@@ -1603,11 +1732,37 @@ function renderLLMView(p) {
       <div class="kv-row"><span>Streamed Tokens Observed</span><span class="kv-val">${llm.spec_decode.tokens_observed || "n/a (use msight bench)"}</span></div>
     </div>`);
 
+  const deps = p.analysis.dependencies;
+  if (deps) {
+    boxes.push(`
+      <div class="llm-box">
+        <h3>CPU/GPU Dependencies &amp; Queue Depth ${provBadge("measured")}</h3>
+        <div class="kv-row"><span>Primary Bottleneck</span><span class="kv-val">${esc(deps.bottleneck_class)}</span></div>
+        <div class="kv-row"><span>In-Flight Queue Depth (avg / max)</span><span class="kv-val">${deps.avg_queue_depth.toFixed(2)} / ${deps.max_queue_depth} CBs</span></div>
+        <div class="kv-row"><span>Empty-Queue Commits</span><span class="kv-val">${deps.empty_queue_commits_pct.toFixed(1)}% (${deps.empty_queue_commits})</span></div>
+        <div class="kv-row"><span>Host Sync Waits</span><span class="kv-val">${deps.sync_wait_count} waits (${deps.sync_wait_total_ms.toFixed(2)} ms)</span></div>
+        <div class="kv-row"><span>MTLEvent / MTLFence Ops</span><span class="kv-val">${deps.event_signals} sig / ${deps.event_waits} wait · ${deps.fence_updates} upd / ${deps.fence_waits} wait</span></div>
+      </div>`);
+  }
+
+  const health = p.analysis.health;
+  if (health) {
+    const csStr = (health.supported_counter_sets || []).length ? health.supported_counter_sets.join(", ") : "timestamp";
+    boxes.push(`
+      <div class="llm-box">
+        <h3>Instrumentation Health &amp; Metal Capabilities</h3>
+        <div class="kv-row"><span>Exposed MTLCounterSets</span><span class="kv-val">${esc(csStr)}</span></div>
+        <div class="kv-row"><span>Clock-Domain Drift</span><span class="kv-val">${health.clock_drift_us.toFixed(2)} µs</span></div>
+        <div class="kv-row"><span>Dropped Samples / Counter Errs</span><span class="kv-val">${health.nat_dropped_samples} / ${health.counter_alloc_failures}</span></div>
+        <div class="kv-row"><span>Runtime MSL Sources Captured</span><span class="kv-val">${health.shader_sources_captured} kernels</span></div>
+      </div>`);
+  }
+
   const hwc = p.analysis.hw_counters || [];
   if (hwc.length) {
     boxes.push(`
       <div class="llm-box">
-        <h3>Xcode GPU Hardware Counters (xctrace)</h3>
+        <h3>Xcode GPU Hardware Counters ${provBadge("xctrace")}</h3>
         ${hwc
           .slice(0, 8)
           .map((c) => `<div class="kv-row"><span>${esc(c.metric)}</span><span class="kv-val">avg ${c.avg.toFixed(2)} · peak ${c.max.toFixed(2)}</span></div>`)

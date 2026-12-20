@@ -536,3 +536,128 @@ body {
 }
 .kv-row:last-child { border-bottom: none; }
 .kv-val { font-family: var(--mono); color: var(--text-strong); }
+
+/* Metric Provenance Badges */
+.prov-badge {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  margin-left: 6px;
+  vertical-align: middle;
+  letter-spacing: 0.01em;
+}
+.prov-badge.measured { background: rgba(48, 209, 88, 0.16); color: #30d158; border: 1px solid rgba(48, 209, 88, 0.32); }
+.prov-badge.compiler { background: rgba(100, 210, 255, 0.14); color: #64d2ff; border: 1px solid rgba(100, 210, 255, 0.28); }
+.prov-badge.estimated { background: rgba(255, 159, 10, 0.15); color: #ff9f0a; border: 1px solid rgba(255, 159, 10, 0.30); }
+.prov-badge.xctrace { background: rgba(191, 90, 242, 0.16); color: #da8fff; border: 1px solid rgba(191, 90, 242, 0.32); }
+.prov-badge.unsupported { background: rgba(142, 142, 147, 0.14); color: #8e8e93; border: 1px solid rgba(142, 142, 147, 0.25); }
+
+/* Dedicated Kernel Details Inspector Drawer (Apple Instruments Style) */
+.kernels-split {
+  display: flex;
+  min-height: 360px;
+}
+.kernels-table-col { flex: 1 1 auto; min-width: 0; }
+.kernel-detail-panel {
+  width: 440px;
+  flex: 0 0 440px;
+  background: #1c1c1e;
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  max-height: 540px;
+}
+@media (max-width: 1120px) {
+  .kernels-split { flex-direction: column; }
+  .kernel-detail-panel { width: 100%; flex: none; border-left: none; border-top: 1px solid var(--border); max-height: none; }
+}
+.kd-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  background: #242426;
+  border-bottom: 1px solid var(--border);
+}
+.kd-title {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-strong);
+  word-break: break-all;
+}
+.kd-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.kd-close {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  border-radius: 5px;
+  width: 24px;
+  height: 24px;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.kd-close:hover { color: var(--text-strong); background: rgba(255,255,255,0.08); }
+.kd-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 6px 10px;
+  background: #1f1f21;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.kd-tab {
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 4px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.kd-tab.active { background: rgba(255, 255, 255, 0.12); color: var(--text-strong); }
+.kd-body {
+  padding: 10px 12px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+}
+.kd-section-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin: 10px 0 5px;
+}
+.kd-section-title:first-child { margin-top: 0; }
+.kd-code {
+  background: #141416;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.48;
+  color: #e5e5ea;
+  overflow: auto;
+  max-height: 360px;
+  white-space: pre;
+  tab-size: 2;
+}
+.kd-rec-item {
+  background: #232325;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--amber);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 11.5px;
+  color: #d1d1d6;
+  margin-bottom: 7px;
+  line-height: 1.45;
+}

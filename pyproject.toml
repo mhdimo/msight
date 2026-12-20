@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "msight"
-version = "0.3.0"
+version = "0.4.0"
 description = "Nsight-style GPU Systems & Compute Profiler for Apple Silicon Metal"
 readme = "README.md"
 requires-python = ">=3.10"
