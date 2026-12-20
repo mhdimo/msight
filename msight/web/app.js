@@ -254,10 +254,19 @@ function renderDiagnostics(p) {
       (d) => `
     <div class="diag-card ${esc(d.severity)}">
       <div class="diag-head">
-        <span>[${esc(d.severity).toUpperCase()}] ${esc(d.title)}</span>
+        <span>[${esc(d.severity).toUpperCase()}] ${esc(d.title)}${d.confidence ? ` <span class="prov-badge ${d.confidence === "high" ? "measured" : "estimated"}">conf: ${esc(d.confidence)}</span>` : ""}</span>
         <span class="diag-metric">${esc(d.metric)}</span>
       </div>
       <div class="diag-detail">${esc(d.detail)}</div>
+      ${
+        d.possible_cause || d.suggested_optimization
+          ? `<div class="diag-meta-grid">
+               <div><strong>Cause:</strong> ${esc(d.possible_cause || "—")}</div>
+               <div><strong>Action:</strong> ${esc(d.suggested_optimization || "—")}</div>
+               ${d.assumptions ? `<div style="grid-column:1/-1"><strong>Scope / Assumptions:</strong> ${esc(d.assumptions)}</div>` : ""}
+             </div>`
+          : ""
+      }
     </div>`
     )
     .join("");
@@ -402,9 +411,12 @@ function renderBubbleStacks(p) {
 
 function provBadge(kind) {
   const labels = {
-    measured: "HW Measured",
+    hardware: "HW Measured",
+    measured: "Measured",
     compiler: "Compiler",
+    static_source: "Static MSL",
     estimated: "Estimated",
+    imported: "Imported",
     xctrace: "xctrace",
     unsupported: "Unsupported",
   };
@@ -428,33 +440,44 @@ function renderKernelDetails(p) {
   const pv = k.provenance || {};
   const col = catColor(k.category, k.color);
   const bwStr = k.est_bw_gbs !== null && k.est_bw_gbs !== undefined
-    ? `${k.est_bw_gbs.toFixed(1)} GB/s${k.bw_eff_pct != null ? ` (${k.bw_eff_pct.toFixed(0)}%)` : ""}`
+    ? `${k.est_bw_gbs.toFixed(1)} GB/s${k.bw_exceeds_dram ? " (>DRAM: partial slice/L2)" : (k.bw_eff_pct != null ? ` (${k.bw_eff_pct.toFixed(0)}%)` : "")}`
     : "n/a (use --per-dispatch)";
 
   const tabs = [
     { id: "overview", label: "Overview" },
-    { id: "launch", label: "Launch & Occ" },
+    { id: "launch", label: "Launch & Reflect" },
     { id: "source", label: k.shader_source ? "Shader Source ●" : "Shader Source" },
     { id: "recs", label: `Guidance (${(k.recommendations || []).length})` },
   ];
 
   let bodyHtml = "";
   if (STATE.kdTab === "overview") {
+    const scopeTag = k.exact ? "HW Dispatch" : "Encoder Averaged";
     bodyHtml = `
-      <div class="kd-section-title">Execution Timing</div>
-      <div class="kv-row"><span>Total GPU Time ${provBadge(pv.timing || (k.exact ? "measured" : "estimated"))}</span><span class="kv-val">${k.total_ms.toFixed(3)} ms (${k.pct_gpu.toFixed(1)}%)</span></div>
+      <div class="kd-section-title">Execution Timing (${scopeTag})</div>
+      <div class="kv-row"><span>Total GPU Time ${provBadge(pv.timing || (k.exact ? "hardware" : "estimated"))}</span><span class="kv-val">${k.total_ms.toFixed(3)} ms (${k.pct_gpu.toFixed(1)}%)</span></div>
       <div class="kv-row"><span>Dispatches</span><span class="kv-val">${fmtInt(k.calls)}${k.indirect_calls ? ` (${k.indirect_calls} indirect)` : ""}</span></div>
-      <div class="kv-row"><span>Avg / P50 / P95 / Max</span><span class="kv-val">${k.avg_us.toFixed(1)} / ${k.p50_us.toFixed(1)} / ${k.p95_us.toFixed(1)} / ${k.max_us.toFixed(1)} µs</span></div>
-      <div class="kd-section-title">Memory &amp; Compute</div>
+      <div class="kv-row"><span>Avg / P50 / P95 / P99</span><span class="kv-val">${k.avg_us.toFixed(1)} / ${k.p50_us.toFixed(1)} / ${k.p95_us.toFixed(1)} / ${(k.p99_us ?? k.max_us).toFixed(1)} µs</span></div>
+      <div class="kd-section-title">Memory, Compute &amp; Provenance</div>
       <div class="kv-row"><span>Classification</span><span class="kv-val">${esc(k.bound_type || "—")}</span></div>
-      <div class="kv-row"><span>Avg Bound Buffers ${provBadge("measured")}</span><span class="kv-val">${k.avg_bound_mb.toFixed(2)} MB</span></div>
-      <div class="kv-row"><span>Kernel Bandwidth ${provBadge(pv.bandwidth || "estimated")}</span><span class="kv-val">${bwStr}</span></div>
-      <div class="kv-row"><span>SIMD Lane Fill ${provBadge(pv.simd_eff || "estimated")}</span><span class="kv-val">${k.simd_eff_pct.toFixed(0)}%</span></div>
-      <div class="kv-row"><span>L1/L2 Cache &amp; Stalls ${provBadge(pv.cache_stalls || "unsupported")}</span><span class="kv-val">${pv.cache_stalls === "xctrace" ? "Imported via xctrace" : "Use --gputrace in Xcode"}</span></div>
+      <div class="kv-row"><span>Logical Bound Buffers ${provBadge("measured")}</span><span class="kv-val">${k.avg_bound_mb.toFixed(2)} MB</span></div>
+      <div class="kv-row"><span>Upper-Bound BW ${provBadge(pv.bandwidth || "estimated")}</span><span class="kv-val">${bwStr}</span></div>
+      <div class="kv-row"><span>Launch SIMD Fill ${provBadge(pv.simd_eff || "estimated")}</span><span class="kv-val">${k.simd_eff_pct.toFixed(0)}%</span></div>
+      <div class="kv-row"><span>Achieved Occupancy ${provBadge("unsupported")}</span><span class="kv-val">Use --gputrace / Xcode</span></div>
+      <div class="kv-row"><span>HW DRAM Bytes / FLOPs ${provBadge("unsupported")}</span><span class="kv-val">Not exposed in public Metal</span></div>
+      <div class="kv-row"><span>L1/L2 Cache &amp; ALU ${provBadge(pv.cache_stalls || "unsupported")}</span><span class="kv-val">${pv.cache_stalls === "imported" ? "Imported via xctrace" : "Use --gputrace in Xcode"}</span></div>
     `;
   } else if (STATE.kdTab === "launch") {
     const gridStr = k.sample_grid ? `[${k.sample_grid.join(" × ")}]` : "—";
     const tgStr = k.sample_tg ? `[${k.sample_tg.join(" × ")}]` : "—";
+    const binds = (k.reflection && k.reflection.bindings) || [];
+    const bindTable = binds.length
+      ? `<div class="kd-section-title">Compiler Reflection Bindings ${provBadge("compiler")}</div>
+         <table class="kd-mini-table">
+           <thead><tr><th>Idx</th><th>Name</th><th>Type</th><th>Access</th><th>Size</th></tr></thead>
+           <tbody>${binds.map((b) => `<tr><td>${b.index}</td><td>${esc(b.name || "—")}</td><td>${esc(b.type)}</td><td>${esc(b.access)}</td><td>${b.data_size ? `${b.data_size}B` : "—"}</td></tr>`).join("")}</tbody>
+         </table>`
+      : "";
     bodyHtml = `
       <div class="kd-section-title">Launch Configuration ${provBadge("measured")}</div>
       <div class="kv-row"><span>Sample Grid</span><span class="kv-val">${gridStr}</span></div>
@@ -462,17 +485,26 @@ function renderKernelDetails(p) {
       <div class="kv-row"><span>Avg Total Threads</span><span class="kv-val">${fmtInt(k.avg_threads)}</span></div>
       <div class="kv-row"><span>Threadgroup SRAM</span><span class="kv-val">${fmtInt(k.tg_mem_bytes || 0)} B / 32,768 B</span></div>
       <div class="kv-row"><span>Bindings (Args / Tex / Smp)</span><span class="kv-val">${k.args_max || 0} / ${k.texs_max || 0} / ${k.samplers_max || 0}</span></div>
-      <div class="kd-section-title">Occupancy &amp; Register Pressure ${provBadge("compiler")}</div>
+      <div class="kd-section-title">Theoretical Occupancy &amp; Register Pressure ${provBadge("compiler")}</div>
       <div class="kv-row"><span>Max Threads / TG</span><span class="kv-val">${k.max_tg || 1024} / 1024</span></div>
       <div class="kv-row"><span>Register Pressure</span><span class="kv-val">${esc(k.reg_pressure || "Low")} (${k.reg_occupancy_pct ?? 100}% cap)</span></div>
       <div class="kv-row"><span>TG SRAM Cap</span><span class="kv-val">${k.tg_mem_occupancy_pct ?? 100}%</span></div>
-      <div class="kv-row"><span>Static Occupancy Ceiling</span><span class="kv-val">${k.est_occupancy_pct ?? 100}%</span></div>
+      <div class="kv-row"><span>Theoretical Occupancy Ceiling</span><span class="kv-val">${k.est_occupancy_pct ?? 100}%</span></div>
       <div class="kv-row"><span>Primary Limiter</span><span class="kv-val">${esc(k.occupancy_limiter || "Balanced")}</span></div>
       <div class="kv-row"><span>Launched TG Fill</span><span class="kv-val">${k.launch_tg_fill_pct ?? 100}% of max_tg</span></div>
+      ${bindTable}
     `;
   } else if (STATE.kdTab === "source") {
     if (k.shader_source) {
+      const sm = k.static_msl;
+      const smHtml = sm
+        ? `<div class="kd-section-title">Static MSL Op Profile ${provBadge("static_source")}</div>
+           <div class="kv-row"><span>Lines / Precisions</span><span class="kv-val">${sm.lines} lines · ${[sm.uses_fp16_bf16 ? "FP16/BF16" : "", sm.uses_fp32 ? "FP32" : ""].filter(Boolean).join("+") || "—"}</span></div>
+           <div class="kv-row"><span>FMA / simdgroup_matrix / simd_*</span><span class="kv-val">${sm.fma_ops} / ${sm.simdgroup_matrix_ops} / ${sm.simd_collective_ops}</span></div>
+           <div class="kv-row"><span>Barriers / Atomics / Textures</span><span class="kv-val">${sm.barriers} / ${sm.atomics} / ${sm.texture_ops}</span></div>`
+        : "";
       bodyHtml = `
+        ${smHtml}
         <div class="kd-section-title">Captured Metal Shader Source (MSL) ${provBadge("measured")}</div>
         <pre class="kd-code">${esc(k.shader_source)}</pre>
       `;
@@ -1244,6 +1276,41 @@ function renderDiffView() {
         })
         .join("")}
     </tbody>`;
+  const kt = document.getElementById("diff-kernel-table");
+  if (kt && d.kernel_diffs) {
+    kt.innerHTML = `
+      <thead>
+        <tr>
+          <th>Kernel</th>
+          <th>Category</th>
+          <th class="num">A Total (ms)</th>
+          <th class="num">B Total (ms)</th>
+          <th class="num">Delta (ms)</th>
+          <th class="num">A Avg (µs)</th>
+          <th class="num">B Avg (µs)</th>
+          <th class="num">Speedup (A/B)</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${d.kernel_diffs
+          .map((k) => {
+            const cls = k.delta_ms > 0.01 ? "lose" : k.delta_ms < -0.01 ? "win" : "";
+            const sp = k.speedup_b_over_a !== null ? `${k.speedup_b_over_a.toFixed(2)}x` : "—";
+            return `
+            <tr>
+              <td style="font-family:var(--mono)">${esc(k.name)}</td>
+              <td>${esc(k.category)}</td>
+              <td class="num">${k.a_ms.toFixed(3)}</td>
+              <td class="num">${k.b_ms.toFixed(3)}</td>
+              <td class="num ${cls}">${k.delta_ms >= 0 ? "+" : ""}${k.delta_ms.toFixed(3)}</td>
+              <td class="num">${k.a_avg_us.toFixed(1)}</td>
+              <td class="num">${k.b_avg_us.toFixed(1)}</td>
+              <td class="num">${sp}</td>
+            </tr>`;
+          })
+          .join("")}
+      </tbody>`;
+  }
 }
 
 /* ============================================================================
@@ -1745,16 +1812,42 @@ function renderLLMView(p) {
       </div>`);
   }
 
+  const sys = p.analysis.system;
+  if (sys && (sys.thermal_state_peak || sys.cpu_util_avg_pct !== null)) {
+    boxes.push(`
+      <div class="llm-box">
+        <h3>System Thermal, VM Pressure &amp; Process CPU ${provBadge("measured")}</h3>
+        <div class="kv-row"><span>Thermal / VM Pressure</span><span class="kv-val">${esc(sys.thermal_state_peak || "—")} / ${esc(sys.vm_pressure_peak || "—")}</span></div>
+        <div class="kv-row"><span>Process CPU (avg / peak)</span><span class="kv-val">${sys.cpu_util_avg_pct !== null ? `${sys.cpu_util_avg_pct}% / ${sys.cpu_util_peak_pct}%` : "—"}</span></div>
+        <div class="kv-row"><span>Context Switches / Threads</span><span class="kv-val">${sys.csw_per_sec_avg !== null ? `${fmtInt(sys.csw_per_sec_avg)}/s` : "—"} · ${sys.thread_count_peak || "—"} th</span></div>
+        <div class="kv-row"><span>Phys Footprint / Wired Peak</span><span class="kv-val">${sys.phys_footprint_peak_mb !== null ? `${sys.phys_footprint_peak_mb} MB` : "—"} / ${sys.wired_peak_mb !== null ? `${sys.wired_peak_mb} MB` : "—"}</span></div>
+        <div class="kv-row"><span>Page Faults / Pageins / GPU Recov</span><span class="kv-val">${fmtInt(sys.page_faults_delta)} / ${fmtInt(sys.pageins_delta)} / ${sys.gpu_recovery_count}</span></div>
+      </div>`);
+  }
+
+  const mem = p.analysis.memory_summary;
+  if (mem) {
+    boxes.push(`
+      <div class="llm-box">
+        <h3>Memory Hierarchy &amp; Fragmentation ${provBadge("measured")}</h3>
+        <div class="kv-row"><span>Allocated / Freed / Net Live</span><span class="kv-val">${mem.allocated_total_mb} / ${mem.freed_total_mb} / ${mem.net_live_mb} MB</span></div>
+        <div class="kv-row"><span>Peak Resident Metal VRAM</span><span class="kv-val">${mem.peak_resident_metal_mb} MB</span></div>
+        <div class="kv-row"><span>MTLHeap Arenas / Sub-allocs</span><span class="kv-val">${mem.heap_count} (${mem.heap_arena_mb} MB) · ${mem.heap_suballoc_count} (${mem.heap_suballoc_mb} MB)</span></div>
+        <div class="kv-row"><span>Small-Alloc Fragmentation (&lt;64KB)</span><span class="kv-val">${mem.small_alloc_lt64kb_pct}%</span></div>
+        <div class="kv-row"><span>Measured Blit DMA Bandwidth ${provBadge(mem.measured_blit_bw_gbs ? "hardware" : "unsupported")}</span><span class="kv-val">${mem.measured_blit_bw_gbs ? `${mem.measured_blit_bw_gbs} GB/s` : "No blit ops"}</span></div>
+      </div>`);
+  }
+
   const health = p.analysis.health;
   if (health) {
     const csStr = (health.supported_counter_sets || []).length ? health.supported_counter_sets.join(", ") : "timestamp";
     boxes.push(`
       <div class="llm-box">
         <h3>Instrumentation Health &amp; Metal Capabilities</h3>
-        <div class="kv-row"><span>Exposed MTLCounterSets</span><span class="kv-val">${esc(csStr)}</span></div>
+        <div class="kv-row"><span>Exposed MTLCounterSets</span><span class="kv-val">${esc(csStr)}${health.mtl4_counter_heap ? " + MTL4CounterHeap" : ""}</span></div>
         <div class="kv-row"><span>Clock-Domain Drift</span><span class="kv-val">${health.clock_drift_us.toFixed(2)} µs</span></div>
         <div class="kv-row"><span>Dropped Samples / Counter Errs</span><span class="kv-val">${health.nat_dropped_samples} / ${health.counter_alloc_failures}</span></div>
-        <div class="kv-row"><span>Runtime MSL Sources Captured</span><span class="kv-val">${health.shader_sources_captured} kernels</span></div>
+        <div class="kv-row"><span>MSL Sources / PSO Reflections</span><span class="kv-val">${health.shader_sources_captured} / ${health.pso_reflections_captured || 0} kernels</span></div>
       </div>`);
   }
 

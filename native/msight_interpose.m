@@ -129,6 +129,7 @@ static atomic_uint_fast64_t g_counter_alloc_failures = 0;
 
 static NSMutableDictionary<NSString *, NSNumber *> *g_sym_table = nil;
 static NSMutableSet<NSNumber *> *g_src_emitted = nil;
+static NSMutableSet<NSNumber *> *g_pso_emitted = nil;
 static atomic_int_fast64_t g_live_buf_bytes = 0;
 static atomic_int_fast64_t g_live_buf_count = 0;
 static atomic_uint_fast64_t g_last_cb_gpu_end_ns = 0;
@@ -205,6 +206,11 @@ static id<MTLCounterSampleBuffer> g_active_sample_buf = nil;
 static NSUInteger g_active_sample_cursor = 0;
 static const NSUInteger kSampleChunkSize = 4096;
 
+/* Metal 4 Counter Heap (MTL4CounterHeapTypeTimestamp) state */
+static id g_mtl4_active_heap = nil;
+static NSUInteger g_mtl4_heap_cursor = 0;
+static bool g_has_mtl4_counter_heap = false;
+
 /* Associated object keys */
 static char kMSightQueueKey;
 static char kMSightCBKey;
@@ -279,6 +285,42 @@ static bool alloc_timestamp_pair(id<MTLDevice> dev,
     *outStart = g_active_sample_cursor;
     *outEnd = g_active_sample_cursor + 1;
     g_active_sample_cursor += 2;
+    os_unfair_lock_unlock(&g_counter_lock);
+    return true;
+}
+
+static bool alloc_mtl4_timestamp_pair(id<MTLDevice> dev,
+                                      id __strong *outHeap,
+                                      NSUInteger *outStart,
+                                      NSUInteger *outEnd) {
+    if (!g_has_mtl4_counter_heap || !dev) return false;
+    os_unfair_lock_lock(&g_counter_lock);
+    if (!g_mtl4_active_heap || (g_mtl4_heap_cursor + 2 > kSampleChunkSize)) {
+        Class descCls = NSClassFromString(@"MTL4CounterHeapDescriptor");
+        SEL selNewHeap = NSSelectorFromString(@"newCounterHeapWithDescriptor:error:");
+        if (!descCls || ![dev respondsToSelector:selNewHeap]) {
+            os_unfair_lock_unlock(&g_counter_lock);
+            return false;
+        }
+        tl_internal_depth++;
+        id desc = [descCls new];
+        /* MTL4CounterHeapTypeTimestamp == 1 */
+        ((void(*)(id, SEL, NSInteger))(void *)objc_msgSend)(desc, NSSelectorFromString(@"setType:"), 1);
+        ((void(*)(id, SEL, NSUInteger))(void *)objc_msgSend)(desc, NSSelectorFromString(@"setCount:"), kSampleChunkSize);
+        NSError *err = nil;
+        g_mtl4_active_heap = ((id(*)(id, SEL, id, NSError **))(void *)objc_msgSend)(dev, selNewHeap, desc, &err);
+        g_mtl4_heap_cursor = 0;
+        tl_internal_depth--;
+        if (!g_mtl4_active_heap) {
+            atomic_fetch_add_explicit(&g_counter_alloc_failures, 1, memory_order_relaxed);
+            os_unfair_lock_unlock(&g_counter_lock);
+            return false;
+        }
+    }
+    *outHeap = g_mtl4_active_heap;
+    *outStart = g_mtl4_heap_cursor;
+    *outEnd = g_mtl4_heap_cursor + 1;
+    g_mtl4_heap_cursor += 2;
     os_unfair_lock_unlock(&g_counter_lock);
     return true;
 }
@@ -463,6 +505,7 @@ static void gputrace_after_cb_commit(void) {
 @property (nonatomic, assign) NSUInteger staticTGMem;
 @property (nonatomic, assign) NSUInteger argCount;
 @property (nonatomic, copy) NSString *shaderSource;
+@property (nonatomic, copy) NSString *reflectionJSON;
 @end
 @implementation MSightPSOInfo @end
 
@@ -496,6 +539,7 @@ static void gputrace_after_cb_commit(void) {
 @property (nonatomic, assign) BOOL byThreads;
 @property (nonatomic, assign) BOOL indirect;
 @property (nonatomic, copy) NSString *shaderSource;
+@property (nonatomic, copy) NSString *reflectionJSON;
 @property (nonatomic, strong) id<MTLBuffer> indirectBuf;
 @property (nonatomic, assign) NSUInteger indirectOffset;
 @end
@@ -524,6 +568,7 @@ static void gputrace_after_cb_commit(void) {
 @property (nonatomic, assign) uint64_t cpuStartNs;
 @property (nonatomic, assign) uint64_t cpuEndNs;
 @property (nonatomic, strong) id<MTLCounterSampleBuffer> sampleBuffer;
+@property (nonatomic, strong) id mtl4CounterHeap;
 @property (nonatomic, assign) NSUInteger startSampleIdx;
 @property (nonatomic, assign) NSUInteger endSampleIdx;
 @property (nonatomic, assign) BOOL hasCounterSamples;
@@ -751,14 +796,20 @@ static void hook_mtl4_compute_enc_class(Class cls);
  * Trace Serialization (Completed Metal 3 & Metal 4 Command Buffers)
  * ============================================================================ */
 
-/* Intern kernel name under g_write_lock; emits {"t":"sym",...} and optional {"t":"src",...} once per unique kernel */
-static uint64_t intern_kernel_symbol_locked(NSString *name, NSString *shaderSource) {
+/* Intern kernel name under g_write_lock; emits {"t":"sym"}, optional {"t":"src"}, and optional {"t":"pso"} once per unique kernel */
+static uint64_t intern_kernel_symbol_locked(MSightDispatchRec *d) {
+    NSString *name = d ? d.kernelName : nil;
+    NSString *shaderSource = d ? d.shaderSource : nil;
+    NSString *reflJSON = d ? d.reflectionJSON : nil;
     NSString *key = (name && name.length > 0) ? name : @"unknown";
     if (!g_sym_table) {
         g_sym_table = [NSMutableDictionary dictionary];
     }
     if (!g_src_emitted) {
         g_src_emitted = [NSMutableSet set];
+    }
+    if (!g_pso_emitted) {
+        g_pso_emitted = [NSMutableSet set];
     }
     NSNumber *existing = g_sym_table[key];
     uint64_t sid = 0;
@@ -779,6 +830,16 @@ static uint64_t intern_kernel_symbol_locked(NSString *name, NSString *shaderSour
         fprintf(g_trace_fp, "{\"t\":\"src\",\"pid\":%d,\"id\":%llu,\"code\":", (int)getpid(), sid);
         json_write_escaped(g_trace_fp, clipped.UTF8String);
         fputs("}\n", g_trace_fp);
+    }
+    if (reflJSON && reflJSON.length > 0 && g_trace_fp && ![g_pso_emitted containsObject:@(sid)]) {
+        [g_pso_emitted addObject:@(sid)];
+        fprintf(g_trace_fp,
+                "{\"t\":\"pso\",\"pid\":%d,\"id\":%llu,\"max_tg\":%lu,\"simd\":%lu,\"static_tg_mem\":%lu,\"bindings\":%s}\n",
+                (int)getpid(), sid,
+                (unsigned long)d.maxThreadsPerTG,
+                (unsigned long)d.simdWidth,
+                (unsigned long)d.tgMemBytes,
+                reflJSON.UTF8String);
     }
     return sid;
 }
@@ -876,15 +937,33 @@ static void emit_completed_cb_values(MSightCBRec *rec,
                 }
             }
             e.sampleBuffer = nil;
+        } else if (e.hasCounterSamples && e.mtl4CounterHeap) {
+            SEL selRes = NSSelectorFromString(@"resolveCounterRange:");
+            if ([e.mtl4CounterHeap respondsToSelector:selRes]) {
+                tl_internal_depth++;
+                NSData *resolved = ((NSData *(*)(id, SEL, NSRange))(void *)objc_msgSend)(
+                    e.mtl4CounterHeap, selRes, NSMakeRange(e.startSampleIdx, 2));
+                tl_internal_depth--;
+                if (resolved && resolved.length >= 2 * sizeof(uint64_t)) {
+                    const uint64_t *ts = (const uint64_t *)resolved.bytes;
+                    uint64_t s = ts[0];
+                    uint64_t f = ts[1];
+                    if (s > 0 && f >= s && s != MTLCounterErrorValue && f != MTLCounterErrorValue) {
+                        eGpuStart = (uint64_t)((int64_t)s + g_gpu_to_cpu_offset_ns);
+                        eGpuEnd   = (uint64_t)((int64_t)f + g_gpu_to_cpu_offset_ns);
+                    }
+                }
+            }
+            e.mtl4CounterHeap = nil;
         }
 
         if (e.dispatches.count > 0) {
-            /* Pre-intern all kernel symbols in this encoder so sym records precede enc */
+            /* Pre-intern all kernel symbols in this encoder so sym/src/pso records precede enc */
             NSUInteger nd = e.dispatches.count;
             uint64_t stackSyms[256];
             uint64_t *symIds = (nd <= 256) ? stackSyms : (uint64_t *)malloc(nd * sizeof(uint64_t));
             for (NSUInteger i = 0; i < nd; i++) {
-                symIds[i] = intern_kernel_symbol_locked(e.dispatches[i].kernelName, e.dispatches[i].shaderSource);
+                symIds[i] = intern_kernel_symbol_locked(e.dispatches[i]);
             }
 
             fprintf(g_trace_fp,
@@ -1375,6 +1454,7 @@ static void emit_completed_cb(id<MTLCommandBuffer> cb, MSightCBRec *rec) {
     d.boundSamplerCount = samplers;
     d.argCount = _psoInfo ? _psoInfo.argCount : 0;
     d.shaderSource = _psoInfo ? _psoInfo.shaderSource : nil;
+    d.reflectionJSON = _psoInfo ? _psoInfo.reflectionJSON : nil;
     d.boundBytes = bytes;
     d.byThreads = byThreads;
     d.indirect = indirect;
@@ -1454,6 +1534,48 @@ static NSString *extract_kernel_snippet(NSString *fullSrc, NSString *fnName) {
     return [fullSrc substringWithRange:NSMakeRange(start, len)];
 }
 
+static NSString *serialize_reflection_bindings(MTLComputePipelineReflection *refl) {
+    if (!refl || ![refl respondsToSelector:@selector(bindings)]) return nil;
+    NSArray<id<MTLBinding>> *bindings = refl.bindings;
+    if (!bindings || bindings.count == 0) return nil;
+    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:bindings.count];
+    for (id<MTLBinding> b in bindings) {
+        NSString *typeStr = @"other";
+        switch (b.type) {
+            case MTLBindingTypeBuffer: typeStr = @"buffer"; break;
+            case MTLBindingTypeThreadgroupMemory: typeStr = @"threadgroup"; break;
+            case MTLBindingTypeTexture: typeStr = @"texture"; break;
+            case MTLBindingTypeSampler: typeStr = @"sampler"; break;
+            default: break;
+        }
+        NSString *accStr = @"read";
+        if (b.access == MTLBindingAccessWriteOnly) accStr = @"write";
+        else if (b.access == MTLBindingAccessReadWrite) accStr = @"rw";
+
+        NSMutableDictionary *item = [NSMutableDictionary dictionaryWithDictionary:@{
+            @"name": b.name ?: @"",
+            @"index": @(b.index),
+            @"type": typeStr,
+            @"access": accStr,
+            @"used": @(b.isUsed),
+        }];
+        if (b.type == MTLBindingTypeBuffer && [b conformsToProtocol:@protocol(MTLBufferBinding)]) {
+            id<MTLBufferBinding> bb = (id<MTLBufferBinding>)b;
+            item[@"data_size"] = @(bb.bufferDataSize);
+            item[@"alignment"] = @(bb.bufferAlignment);
+        } else if (b.type == MTLBindingTypeThreadgroupMemory && [b conformsToProtocol:@protocol(MTLThreadgroupBinding)]) {
+            id<MTLThreadgroupBinding> tb = (id<MTLThreadgroupBinding>)b;
+            item[@"data_size"] = @(tb.threadgroupMemoryDataSize);
+            item[@"alignment"] = @(tb.threadgroupMemoryAlignment);
+        }
+        [arr addObject:item];
+    }
+    NSError *jerr = nil;
+    NSData *jd = [NSJSONSerialization dataWithJSONObject:arr options:0 error:&jerr];
+    if (!jd) return nil;
+    return [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding];
+}
+
 static void tag_pso(id<MTLComputePipelineState> pso, id<MTLFunction> fn, NSString *fnName, NSString *label, MTLComputePipelineReflection *refl) {
     if (!pso) return;
     MSightPSOInfo *info = [MSightPSOInfo new];
@@ -1464,6 +1586,7 @@ static void tag_pso(id<MTLComputePipelineState> pso, id<MTLFunction> fn, NSStrin
     info.staticTGMem = pso.staticThreadgroupMemoryLength;
     if (refl && [refl respondsToSelector:@selector(bindings)]) {
         info.argCount = refl.bindings.count;
+        info.reflectionJSON = serialize_reflection_bindings(refl);
     }
     if (fn) {
         NSString *src = objc_getAssociatedObject(fn, &kMSightFnSrcKey);
@@ -2234,6 +2357,7 @@ static MSightDispatchRec *log_dispatch_on_rec(MSightEncoderRec *rec, MTLSize g, 
     d.boundSamplerCount = [rec totalBoundSamplerCount];
     d.argCount = info ? info.argCount : 0;
     d.shaderSource = info ? info.shaderSource : nil;
+    d.reflectionJSON = info ? info.reflectionJSON : nil;
     d.boundBytes = [rec totalBoundBytes];
     d.byThreads = byThreads;
     d.indirect = indirect;
@@ -2372,6 +2496,27 @@ static id my_mtl4cb_computeEnc(id self, SEL _cmd) {
         encRec.cbId = cbRec.cbId;
         encRec.kind = @"compute";
         encRec.cpuStartNs = now_ns();
+        encRec.splitMode = atomic_load_explicit(&g_per_dispatch, memory_order_relaxed);
+
+        /* Write hardware GPU start timestamp into MTL4CounterHeap if supported */
+        SEL selWriteTS = NSSelectorFromString(@"writeTimestampWithGranularity:intoHeap:atIndex:");
+        if (g_has_mtl4_counter_heap && [enc respondsToSelector:selWriteTS]) {
+            id<MTLDevice> dev = [self respondsToSelector:@selector(device)] ? [self performSelector:@selector(device)] : g_primary_device;
+            id heap = nil;
+            NSUInteger sIdx = 0, eIdx = 0;
+            if (alloc_mtl4_timestamp_pair(dev, &heap, &sIdx, &eIdx)) {
+                NSInteger gran = encRec.splitMode ? 1 : 0; /* 1=Precise, 0=Relaxed */
+                tl_internal_depth++;
+                ((void(*)(id, SEL, NSInteger, id, NSUInteger))(void *)objc_msgSend)(
+                    enc, selWriteTS, gran, heap, sIdx);
+                tl_internal_depth--;
+                encRec.mtl4CounterHeap = heap;
+                encRec.startSampleIdx = sIdx;
+                encRec.endSampleIdx = eIdx;
+                encRec.hasCounterSamples = YES;
+            }
+        }
+
         @synchronized(cbRec) {
             [cbRec.encoders addObject:encRec];
         }
@@ -2420,6 +2565,7 @@ static void mtl4_commit_with_feedback(id queue, const id *cbs, NSUInteger count,
         if (rec && rec.captured) {
             rec.queueId = qid;
             rec.commitNs = commitTs;
+            rec.inflightAtCommit = atomic_fetch_add_explicit(&g_inflight_cbs, 1, memory_order_relaxed);
             [capturedRecs addObject:rec];
             NSString *lbl = nil;
             if ([cb respondsToSelector:@selector(label)]) {
@@ -2452,6 +2598,9 @@ static void mtl4_commit_with_feedback(id queue, const id *cbs, NSUInteger count,
                 NSUInteger n = capturedRecs.count;
                 uint64_t step = (n > 0 && gEnd > gStart) ? (gEnd - gStart) / n : 0;
                 for (NSUInteger i = 0; i < n; i++) {
+                    atomic_fetch_add_explicit(&g_cb_completed_count, 1, memory_order_relaxed);
+                    int64_t prev = atomic_fetch_sub_explicit(&g_inflight_cbs, 1, memory_order_relaxed);
+                    if (prev <= 0) atomic_store_explicit(&g_inflight_cbs, 0, memory_order_relaxed);
                     uint64_t s = gStart + i * step;
                     uint64_t e = (i == n - 1) ? gEnd : (gStart + (i + 1) * step);
                     NSString *lbl = capturedLabels[i].length > 0 ? capturedLabels[i] : nil;
@@ -2590,7 +2739,19 @@ static void my_mtl4enc_fillBuf(id self, SEL _cmd, id<MTLBuffer> buf, NSRange ran
 static void my_mtl4enc_end(id self, SEL _cmd) {
     if (tl_internal_depth == 0) {
         MSightEncoderRec *rec = objc_getAssociatedObject(self, &kMSightEncKey);
-        if (rec) rec.cpuEndNs = now_ns();
+        if (rec) {
+            rec.cpuEndNs = now_ns();
+            if (rec.hasCounterSamples && rec.mtl4CounterHeap) {
+                SEL selWriteTS = NSSelectorFromString(@"writeTimestampWithGranularity:intoHeap:atIndex:");
+                if ([self respondsToSelector:selWriteTS]) {
+                    NSInteger gran = rec.splitMode ? 1 : 0;
+                    tl_internal_depth++;
+                    ((void(*)(id, SEL, NSInteger, id, NSUInteger))(void *)objc_msgSend)(
+                        self, selWriteTS, gran, rec.mtl4CounterHeap, rec.endSampleIdx);
+                    tl_internal_depth--;
+                }
+            }
+        }
     }
     IMP orig = table_get(&tbl_mtl4enc_end, object_getClass(self));
     ((void(*)(id, SEL))orig)(self, _cmd);
@@ -3009,21 +3170,41 @@ static void write_metadata_header(id<MTLDevice> dev) {
         json_write_escaped(g_trace_fp, dev.name.UTF8String);
         fprintf(g_trace_fp, ",\"recommended_max_working_set\":%llu,\"unified_memory\":%s,"
                             "\"has_hw_timestamps\":%s,\"per_dispatch\":%s,\"gpu_offset_ns\":%lld,"
-                            "\"supports_stage_boundary\":%s,\"supports_dispatch_boundary\":%s,"
-                            "\"mtl4_supported\":%s,\"counter_sets\":[",
+                            "\"supports_stage_boundary\":%s,\"supports_draw_boundary\":%s,"
+                            "\"supports_dispatch_boundary\":%s,\"supports_blit_boundary\":%s,"
+                            "\"mtl4_supported\":%s,\"mtl4_counter_heap\":%s,\"counter_sets\":[",
                 (unsigned long long)dev.recommendedMaxWorkingSetSize,
                 dev.hasUnifiedMemory ? "true" : "false",
                 g_has_timestamp_counters ? "true" : "false",
                 atomic_load_explicit(&g_per_dispatch, memory_order_relaxed) ? "true" : "false",
                 (long long)g_gpu_to_cpu_offset_ns,
                 [dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary] ? "true" : "false",
+                [dev supportsCounterSampling:MTLCounterSamplingPointAtDrawBoundary] ? "true" : "false",
                 [dev supportsCounterSampling:MTLCounterSamplingPointAtDispatchBoundary] ? "true" : "false",
-                [dev respondsToSelector:NSSelectorFromString(@"newMTL4CommandQueue")] ? "true" : "false");
+                [dev supportsCounterSampling:MTLCounterSamplingPointAtBlitBoundary] ? "true" : "false",
+                [dev respondsToSelector:NSSelectorFromString(@"newMTL4CommandQueue")] ? "true" : "false",
+                g_has_mtl4_counter_heap ? "true" : "false");
         BOOL firstCS = YES;
         for (id<MTLCounterSet> cs in dev.counterSets) {
             if (!firstCS) fputc(',', g_trace_fp);
             firstCS = NO;
             json_write_escaped(g_trace_fp, cs.name.UTF8String);
+        }
+        fputs("],\"counter_details\":[", g_trace_fp);
+        BOOL firstCD = YES;
+        for (id<MTLCounterSet> cs in dev.counterSets) {
+            if (!firstCD) fputc(',', g_trace_fp);
+            firstCD = NO;
+            fputs("{\"set\":", g_trace_fp);
+            json_write_escaped(g_trace_fp, cs.name.UTF8String);
+            fputs(",\"counters\":[", g_trace_fp);
+            BOOL firstC = YES;
+            for (id<MTLCounter> c in cs.counters) {
+                if (!firstC) fputc(',', g_trace_fp);
+                firstC = NO;
+                json_write_escaped(g_trace_fp, c.name.UTF8String);
+            }
+            fputs("]}", g_trace_fp);
         }
         fputs("],\"process\":", g_trace_fp);
         json_write_escaped(g_trace_fp, procName.UTF8String);
@@ -3146,7 +3327,11 @@ static void msight_init(void) {
                 if (cb2) hook_cb_class(object_getClass(cb2));
             }
 
-            /* Discover & hook Metal 4 concrete classes if available on this OS/GPU */
+            /* Discover & hook Metal 4 concrete classes & MTL4CounterHeap if available on this OS/GPU */
+            SEL selNew4Heap = NSSelectorFromString(@"newCounterHeapWithDescriptor:error:");
+            if (NSClassFromString(@"MTL4CounterHeapDescriptor") && [dev respondsToSelector:selNew4Heap]) {
+                g_has_mtl4_counter_heap = true;
+            }
             SEL selNew4Q = NSSelectorFromString(@"newMTL4CommandQueue");
             SEL selNew4CB = NSSelectorFromString(@"newCommandBuffer");
             if ([dev respondsToSelector:selNew4Q] && [dev respondsToSelector:selNew4CB]) {

@@ -30,6 +30,7 @@ class TraceBundle:
     tokens: list[dict[str, Any]] = field(default_factory=list)
     stats: list[dict[str, Any]] = field(default_factory=list)
     shader_sources: dict[str, str] = field(default_factory=dict)
+    pso_reflections: dict[str, dict[str, Any]] = field(default_factory=dict)
     t0_ns: int = 0
     t_end_ns: int = 0
 
@@ -71,6 +72,7 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
     bundle = TraceBundle(path=os.path.abspath(path), name=bundle_name)
     sym_tables: dict[int, dict[int, str]] = {}
     src_records: list[tuple[int, int, str]] = []
+    pso_records: list[tuple[int, int, dict[str, Any]]] = []
     sync_events: list[dict[str, Any]] = []
 
     for fp in files:
@@ -91,6 +93,8 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
                     code = rec.get("code")
                     if isinstance(code, str) and code:
                         src_records.append((int(rec.get("pid", 0)), int(rec.get("id", 0)), code))
+                elif t == "pso":
+                    pso_records.append((int(rec.get("pid", 0)), int(rec.get("id", 0)), rec))
                 elif t == "stats":
                     bundle.stats.append(rec)
                 elif t == "meta":
@@ -156,6 +160,15 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
             kname = sym_tables.get(pid, {}).get(sid)
             if kname and kname not in bundle.shader_sources:
                 bundle.shader_sources[kname] = code
+        for pid, sid, pso_rec in pso_records:
+            kname = sym_tables.get(pid, {}).get(sid)
+            if kname and kname not in bundle.pso_reflections:
+                bundle.pso_reflections[kname] = {
+                    "max_tg": int(pso_rec.get("max_tg", 1024)),
+                    "simd": int(pso_rec.get("simd", 32)),
+                    "static_tg_mem": int(pso_rec.get("static_tg_mem", 0)),
+                    "bindings": pso_rec.get("bindings") or [],
+                }
 
     bundle.tokens.sort(key=lambda tk: tk.get("ts_ns", 0))
 

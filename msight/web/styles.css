@@ -549,11 +549,16 @@ body {
   vertical-align: middle;
   letter-spacing: 0.01em;
 }
-.prov-badge.measured { background: rgba(48, 209, 88, 0.16); color: #30d158; border: 1px solid rgba(48, 209, 88, 0.32); }
-.prov-badge.compiler { background: rgba(100, 210, 255, 0.14); color: #64d2ff; border: 1px solid rgba(100, 210, 255, 0.28); }
+.prov-badge.hardware, .prov-badge.measured { background: rgba(48, 209, 88, 0.16); color: #30d158; border: 1px solid rgba(48, 209, 88, 0.32); }
+.prov-badge.compiler, .prov-badge.static_source { background: rgba(100, 210, 255, 0.14); color: #64d2ff; border: 1px solid rgba(100, 210, 255, 0.28); }
 .prov-badge.estimated { background: rgba(255, 159, 10, 0.15); color: #ff9f0a; border: 1px solid rgba(255, 159, 10, 0.30); }
-.prov-badge.xctrace { background: rgba(191, 90, 242, 0.16); color: #da8fff; border: 1px solid rgba(191, 90, 242, 0.32); }
+.prov-badge.imported, .prov-badge.xctrace { background: rgba(191, 90, 242, 0.16); color: #da8fff; border: 1px solid rgba(191, 90, 242, 0.32); }
 .prov-badge.unsupported { background: rgba(142, 142, 147, 0.14); color: #8e8e93; border: 1px solid rgba(142, 142, 147, 0.25); }
+.diag-meta-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border-subtle); font-size: 11px; color: #98989d; }
+.diag-meta-grid strong { color: #d1d1d6; font-weight: 600; }
+.kd-mini-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 10.5px; margin-top: 4px; }
+.kd-mini-table th, .kd-mini-table td { padding: 3px 5px; border-bottom: 1px solid var(--border-subtle); text-align: left; }
+.kd-mini-table th { color: var(--muted); font-weight: 600; }
 
 /* Dedicated Kernel Details Inspector Drawer (Apple Instruments Style) */
 .kernels-split {

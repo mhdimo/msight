@@ -5,7 +5,7 @@
 ██║╚██╔╝██║╚════██║██║██║   ██║██╔══██║   ██║
 ██║ ╚═╝ ██║███████║██║╚██████╔╝██║  ██║   ██║
 ╚═╝     ╚═╝╚══════╝╚═╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝
-Metal GPU Systems & Compute Profiler  v0.4.0
+Metal GPU Systems & Compute Profiler  v0.5.0
 ```
 
 # msight — Nsight-Style Metal GPU Systems & Compute Profiler
@@ -33,6 +33,14 @@ Compiles the native Metal interposer + built-in transformer-block Metal benchmar
 - **Hardware GPU Timestamps (`MTLCounterSampleBuffer` / `GPUTimestamp`)**:
   - **Timeline Mode (default, Nsight Systems style)**: Near-zero perturbation pass-level hardware timestamps + full command buffer & dispatch metadata.
   - **Per-Dispatch Mode (`--per-dispatch`, Nsight Compute style)**: Transparently isolates batched dispatches with hardware timestamps + `MTLFence` synchronization for exact nanosecond GPU duration per kernel.
+- **Metal 4 `MTL4CounterHeap` Timestamps + Full Compiler Reflection + Static MSL Analysis (`v0.5.0`)**:
+  - Uses `MTL4CounterHeap` (`MTL4CounterHeapTypeTimestamp`, `Relaxed`/`Precise`) for hardware-timed Metal 4 compute passes, captures full `MTLComputePipelineReflection` bindings (`{"t":"pso"}`), and runs static MSL op profiling (`fma`, `simdgroup_matrix`, `simd_*`, barriers, atomics, precision) inside **Kernel Details**.
+- **Normalized Metric Provenance Schema & Evidence-Based Diagnostics (`v0.5.0`)**:
+  - Every kernel metric carries `{value, unit, provenance, scope, confidence}` (`hardware`, `measured`, `compiler`, `static_source`, `estimated`, `imported`, `unsupported`) — never fabricating unsupported AGX hardware counters — and every diagnostic reports observed metric, evidence, confidence, cause, optimization, and assumptions.
+- **Unprivileged System Telemetry v2 (`v0.5.0`)**:
+  - Extends 20 Hz IOKit `IOAccelerator` GPU telemetry with `NSProcessInfo.thermalState`, macOS VM memory pressure (`kern.memorystatus_vm_pressure_level`), process CPU %, context switches/s, page faults/pageins, physical footprint, and wired bytes — zero `sudo`.
+- **Per-Kernel Regression Diff & Deterministic Microbenchmarks (`./bin/msight microbench`, `v0.5.0`)**:
+  - Compares individual kernels across captures in `msight diff` / Web UI and includes a deterministic Apple Silicon microbenchmark suite (DRAM streaming, FP32/FP16 FMA, Tiled GEMM, Decode GEMV, Reduction, SiLU, Blit DMA, and msight instrumentation overhead %). See [docs/AUDIT.md](docs/AUDIT.md) and [docs/HARDWARE_CAPABILITIES.md](docs/HARDWARE_CAPABILITIES.md).
 - **Dedicated `Kernel Details` View & Metric Provenance Badges (`v0.4.0`)**:
   - Clicking any kernel in `Compute Kernels` opens an Nsight Compute-style inspector panel (`Overview`, `Launch & Occ`, `Shader Source`, `Guidance`) with explicit provenance tags (`HW Measured`, `Compiler`, `Estimated`, `xctrace`, `Unsupported`) on every metric.
 - **Runtime Metal Shader Source Capture (`v0.4.0`)**:

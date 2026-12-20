@@ -179,6 +179,46 @@ def _ts_in_intervals(ts: int, starts: list[int], intervals: list[tuple[int, int]
     return -1
 
 
+def _metric(
+    value: Any,
+    unit: str,
+    provenance: str,
+    scope: str = "dispatch",
+    confidence: str = "high",
+    note: str | None = None,
+) -> dict[str, Any]:
+    """Normalized metric envelope enforcing explicit provenance, unit, scope, and confidence."""
+    out: dict[str, Any] = {
+        "value": value,
+        "unit": unit,
+        "provenance": provenance,
+        "scope": scope,
+        "confidence": confidence,
+    }
+    if note:
+        out["note"] = note
+    return out
+
+
+def _analyze_msl_source(code: str | None) -> dict[str, Any] | None:
+    """Static analysis of captured Metal Shading Language source (provenance: static_source)."""
+    if not code:
+        return None
+    return {
+        "provenance": "static_source",
+        "lines": code.count("\n") + 1,
+        "fma_ops": len(re.findall(r"\bfma\s*\(", code)),
+        "simdgroup_matrix_ops": len(re.findall(r"\bsimdgroup_(?:matrix|load|store|multiply_accumulate)\b", code)),
+        "simd_collective_ops": len(re.findall(r"\bsimd_(?:sum|max|min|shuffle|broadcast|prefix|ballot)\w*\b", code)),
+        "barriers": len(re.findall(r"\bthreadgroup_barrier\b", code)),
+        "atomics": len(re.findall(r"\batomic_\w+", code)),
+        "texture_ops": len(re.findall(r"\.(?:sample|read|write)\s*\(", code)),
+        "threadgroup_decls": len(re.findall(r"\bthreadgroup\b", code)),
+        "uses_fp16_bf16": bool(re.search(r"\b(?:half|bfloat)\d*\b", code)),
+        "uses_fp32": bool(re.search(r"\bfloat\d*\b", code)),
+    }
+
+
 def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dict[str, Any]:
     """Compute full Nsight Systems + Nsight Compute metrics, bubble stacks, VRAM, and telemetry."""
     t0 = bundle.t0_ns
@@ -627,18 +667,90 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
         if not k_recs:
             k_recs.append("Launch geometry and compiler limits look healthy. Capture with `--gputrace` for Xcode AGX ALU/cache counters.")
 
+        is_exact_k = ks["exact_calls"] == calls and calls > 0
+        src_code = bundle.shader_sources.get(ks["name"])
+        static_msl = _analyze_msl_source(src_code)
+        refl_info = bundle.pso_reflections.get(ks["name"])
+        bw_exceeds_dram = bool(est_bw_gbs is not None and est_bw_gbs > peak_bw_gbs * 1.15)
+        bw_note = (
+            "Exceeds DRAM ceiling: bound buffer length > actual slice transferred or L2-resident."
+            if bw_exceeds_dram
+            else "Upper bound from total bound MTLBuffer.length / GPU time (not hardware DRAM byte counter)."
+        )
+
+        norm_metrics = {
+            "gpu_duration_ns": _metric(
+                round(avg_us * 1000.0, 1),
+                "ns",
+                "hardware" if is_exact_k else "estimated",
+                scope="dispatch" if is_exact_k else "encoder_averaged",
+                confidence="high" if is_exact_k else "low",
+                note=None if is_exact_k else "Encoder-level pass duration divided equally across batched dispatches.",
+            ),
+            "theoretical_occupancy": _metric(
+                round(est_occupancy_pct, 1),
+                "%",
+                "compiler",
+                scope="pipeline",
+                confidence="medium",
+                note=f"Static ceiling from maxTotalThreadsPerThreadgroup={max_tg_val}/1024 and {tg_mem_val} B TG SRAM.",
+            ),
+            "achieved_occupancy": _metric(
+                None, "%", "unsupported", scope="dispatch", confidence="none",
+                note="Apple Silicon public Metal APIs do not expose dynamic achieved occupancy.",
+            ),
+            "register_pressure": _metric(
+                reg_pressure, "tier", "compiler", scope="pipeline", confidence="medium",
+                note=f"Inferred from compiler-capped maxTotalThreadsPerThreadgroup={max_tg_val}.",
+            ),
+            "launch_simd_fill": _metric(
+                round(simd_eff_pct_val, 1), "%", "estimated", scope="dispatch", confidence="medium",
+                note="Launch geometry fill vs 32-lane threadExecutionWidth; runtime branch divergence is unsupported.",
+            ),
+            "logical_bound_mb": _metric(
+                round(avg_bytes / (1024 * 1024), 4), "MB", "measured", scope="dispatch", confidence="high",
+                note="Sum of bound MTLBuffer lengths; not equal to actual bytes transferred.",
+            ),
+            "upper_bound_bw_gbs": _metric(
+                round(est_bw_gbs, 2) if est_bw_gbs is not None else None,
+                "GB/s",
+                "estimated" if est_bw_gbs is not None else "unsupported",
+                scope="dispatch",
+                confidence="low" if bw_exceeds_dram else ("medium" if est_bw_gbs is not None else "none"),
+                note=bw_note,
+            ),
+            "dram_bytes_transferred": _metric(
+                None, "B", "unsupported", scope="dispatch", confidence="none",
+                note="Use `--gputrace` in Xcode Metal Debugger or `msight attach-xctrace`.",
+            ),
+            "l1_l2_cache_hit_rate": _metric(
+                None, "%", "imported" if bundle.hw_counters else "unsupported",
+                scope="device", confidence="high" if bundle.hw_counters else "none",
+            ),
+            "alu_utilization": _metric(
+                None, "%", "imported" if bundle.hw_counters else "unsupported",
+                scope="device", confidence="high" if bundle.hw_counters else "none",
+            ),
+            "compute_flops": _metric(
+                None, "FLOPs", "unsupported", scope="dispatch", confidence="none",
+                note="Hardware FLOP counters are not exposed via public Metal APIs.",
+            ),
+        }
+
         kernels_out.append({
             "name": ks["name"],
             "category": ks["category"],
             "color": ks["color"],
             "calls": calls,
-            "exact": ks["exact_calls"] == calls and calls > 0,
+            "exact": is_exact_k,
+            "timing_scope": "dispatch_hw" if is_exact_k else "encoder_averaged",
             "total_ms": ks["total_gpu_us"] / 1e3,
             "pct_gpu": 100.0 * ks["total_gpu_us"] / denom_gpu_us,
             "avg_us": avg_us,
             "min_us": durs[0] if durs else 0.0,
             "p50_us": _percentile(durs, 50),
             "p95_us": _percentile(durs, 95),
+            "p99_us": _percentile(durs, 99),
             "max_us": durs[-1] if durs else 0.0,
             "avg_threads": ks["total_threads_sum"] / calls if calls else 0.0,
             "avg_tg_size": avg_tg_size,
@@ -652,6 +764,7 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
             "simd_eff_pct": simd_eff_pct_val,
             "avg_bound_mb": avg_bytes / (1024 * 1024),
             "est_bw_gbs": est_bw_gbs,
+            "bw_exceeds_dram": bw_exceeds_dram,
             "bw_eff_pct": bw_eff_pct,
             "bound_type": bound_type,
             "tg_mem_bytes": tg_mem_val,
@@ -661,16 +774,19 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
             "indirect_calls": ks["indirect_calls"],
             "sample_grid": ks["sample_grid"],
             "sample_tg": ks["sample_tg"],
-            "shader_source": bundle.shader_sources.get(ks["name"]),
+            "shader_source": src_code,
+            "static_msl": static_msl,
+            "reflection": refl_info,
+            "metrics": norm_metrics,
             "recommendations": k_recs,
             "provenance": {
-                "timing": "measured" if (ks["exact_calls"] == calls and calls > 0) else "estimated",
+                "timing": "hardware" if is_exact_k else "estimated",
                 "launch_config": "measured",
                 "occupancy": "compiler",
                 "register_pressure": "compiler",
                 "simd_eff": "estimated",
                 "bandwidth": "estimated",
-                "cache_stalls": "xctrace" if bundle.hw_counters else "unsupported",
+                "cache_stalls": "imported" if bundle.hw_counters else "unsupported",
             },
         })
     kernels_out.sort(key=lambda r: (r["total_ms"], r["calls"]), reverse=True)
@@ -760,6 +876,64 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
     hw_counter_summary.sort(key=_hw_priority)
 
     heap_suballoc_count = sum(1 for a in bundle.allocs if a.get("kind") == "heap_buf")
+    heap_suballoc_bytes = sum(int(a.get("bytes", 0)) for a in bundle.allocs if a.get("kind") == "heap_buf")
+    heap_count = sum(1 for a in bundle.allocs if a.get("kind") == "heap")
+    heap_arena_bytes = sum(int(a.get("bytes", 0)) for a in bundle.allocs if a.get("kind") == "heap")
+    small_allocs = sum(1 for a in bundle.allocs if int(a.get("bytes", 0)) < 65536)
+    small_alloc_pct = (100.0 * small_allocs / alloc_count) if alloc_count > 0 else 0.0
+    measured_blit_bw_gbs = (
+        (total_blit_bytes / (total_blit_gpu_us * 1e-6)) / 1e9
+        if (total_blit_bytes > 0 and total_blit_gpu_us > 0.1)
+        else None
+    )
+
+    # System Telemetry v2 Summary (Thermal, VM Pressure, CPU Util, Context Switches, Footprints)
+    _THERMAL_NAMES = {0: "Nominal", 1: "Fair", 2: "Serious", 3: "Critical"}
+    _VM_NAMES = {1: "Normal", 2: "Warn", 4: "Critical"}
+    thermal_vals = [int(tm["thermal_state"]) for tm in bundle.telemetry if "thermal_state" in tm and int(tm["thermal_state"]) >= 0]
+    vm_vals = [int(tm["vm_pressure_level"]) for tm in bundle.telemetry if "vm_pressure_level" in tm and int(tm["vm_pressure_level"]) >= 0]
+    cpu_pcts = [float(tm["cpu_util_pct"]) for tm in bundle.telemetry if "cpu_util_pct" in tm]
+    csw_rates = [float(tm["csw_per_sec"]) for tm in bundle.telemetry if "csw_per_sec" in tm]
+    fp_vals = [int(tm["phys_footprint_bytes"]) for tm in bundle.telemetry if int(tm.get("phys_footprint_bytes", 0)) > 0]
+    wired_vals = [int(tm["wired_bytes"]) for tm in bundle.telemetry if int(tm.get("wired_bytes", 0)) > 0]
+    th_vals = [int(tm["thread_count"]) for tm in bundle.telemetry if int(tm.get("thread_count", 0)) > 0]
+    pf_vals = [int(tm["page_faults"]) for tm in bundle.telemetry if "page_faults" in tm]
+    pi_vals = [int(tm["pageins"]) for tm in bundle.telemetry if "pageins" in tm]
+    recov_vals = [int(tm["gpu_recovery_count"]) for tm in bundle.telemetry if "gpu_recovery_count" in tm]
+
+    peak_thermal = max(thermal_vals) if thermal_vals else None
+    peak_vm = max(vm_vals) if vm_vals else None
+    peak_phys_fp_mb = (max(fp_vals) / (1024 * 1024)) if fp_vals else None
+    system_telemetry = {
+        "thermal_state_code": peak_thermal,
+        "thermal_state_peak": _THERMAL_NAMES.get(peak_thermal, "Unknown") if peak_thermal is not None else None,
+        "vm_pressure_code": peak_vm,
+        "vm_pressure_peak": _VM_NAMES.get(peak_vm, f"Level {peak_vm}") if peak_vm is not None else None,
+        "cpu_util_avg_pct": round(sum(cpu_pcts) / len(cpu_pcts), 1) if cpu_pcts else None,
+        "cpu_util_peak_pct": round(max(cpu_pcts), 1) if cpu_pcts else None,
+        "csw_per_sec_avg": round(sum(csw_rates) / len(csw_rates), 1) if csw_rates else None,
+        "page_faults_delta": (max(pf_vals) - min(pf_vals)) if len(pf_vals) >= 2 else 0,
+        "pageins_delta": (max(pi_vals) - min(pi_vals)) if len(pi_vals) >= 2 else 0,
+        "phys_footprint_peak_mb": round(peak_phys_fp_mb, 1) if peak_phys_fp_mb is not None else None,
+        "wired_peak_mb": round(max(wired_vals) / (1024 * 1024), 1) if wired_vals else None,
+        "thread_count_peak": max(th_vals) if th_vals else None,
+        "gpu_recovery_count": max(recov_vals) if recov_vals else 0,
+    }
+
+    memory_summary = {
+        "allocated_total_mb": round(alloc_total_bytes / (1024 * 1024), 2),
+        "freed_total_mb": round(free_total_bytes / (1024 * 1024), 2),
+        "net_live_mb": round(net_retained_bytes / (1024 * 1024), 2),
+        "peak_resident_metal_mb": round(peak_dev_alloc_mb, 2),
+        "peak_rss_mb": round(peak_rss_mb, 2),
+        "peak_phys_footprint_mb": round(peak_phys_fp_mb, 2) if peak_phys_fp_mb is not None else None,
+        "heap_count": heap_count,
+        "heap_arena_mb": round(heap_arena_bytes / (1024 * 1024), 2),
+        "heap_suballoc_count": heap_suballoc_count,
+        "heap_suballoc_mb": round(heap_suballoc_bytes / (1024 * 1024), 2),
+        "small_alloc_lt64kb_pct": round(small_alloc_pct, 1),
+        "measured_blit_bw_gbs": round(measured_blit_bw_gbs, 2) if measured_blit_bw_gbs is not None else None,
+    }
 
     # CPU/GPU Dependency, Queue Depth & Event/Fence Synchronization Analytics
     q_depths = [
@@ -817,16 +991,28 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
 
     # Instrumentation health & hardware capability discovery
     counter_sets: list[str] = []
+    counter_details: list[dict[str, Any]] = []
     supports_stage = False
+    supports_draw = False
     supports_dispatch = False
+    supports_blit = False
+    mtl4_counter_heap = False
     for m in bundle.metas:
         for cs in m.get("counter_sets") or ():
             if str(cs) not in counter_sets:
                 counter_sets.append(str(cs))
+        if m.get("counter_details") and not counter_details:
+            counter_details = list(m["counter_details"])
         if m.get("supports_stage_boundary"):
             supports_stage = True
+        if m.get("supports_draw_boundary"):
+            supports_draw = True
         if m.get("supports_dispatch_boundary"):
             supports_dispatch = True
+        if m.get("supports_blit_boundary"):
+            supports_blit = True
+        if m.get("mtl4_counter_heap"):
+            mtl4_counter_heap = True
 
     nat_dropped = sum(int(s.get("nat_dropped", 0)) for s in bundle.stats)
     cnt_failures = sum(int(s.get("counter_alloc_failures", 0)) for s in bundle.stats)
@@ -835,12 +1021,17 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
 
     health = {
         "supported_counter_sets": counter_sets,
+        "counter_details": counter_details,
         "supports_stage_boundary": supports_stage,
+        "supports_draw_boundary": supports_draw,
         "supports_dispatch_boundary": supports_dispatch,
+        "supports_blit_boundary": supports_blit,
+        "mtl4_counter_heap": mtl4_counter_heap,
         "nat_dropped_samples": nat_dropped,
         "counter_alloc_failures": cnt_failures,
         "clock_drift_us": round(max_drift_us, 2),
         "shader_sources_captured": len(bundle.shader_sources),
+        "pso_reflections_captured": len(bundle.pso_reflections),
         "stats_present": len(bundle.stats) > 0,
     }
 
@@ -942,7 +1133,7 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
     }
 
     diagnostics = _generate_diagnostics(
-        overview, categories_out, kernels_out, bubbles, bubble_hotspots, native_bubble_hotspots
+        overview, categories_out, kernels_out, bubbles, bubble_hotspots, native_bubble_hotspots, system_telemetry
     )
     llm_analysis = _analyze_llm_inference(
         bundle=bundle,
@@ -966,6 +1157,8 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
         "native_hotspots": native_hotspots,
         "hw_counters": hw_counter_summary,
         "dependencies": dependencies,
+        "system": system_telemetry,
+        "memory_summary": memory_summary,
         "health": health,
         "provenance": provenance,
         "diagnostics": diagnostics,
@@ -1251,6 +1444,7 @@ def _generate_diagnostics(
     bubbles: list[dict[str, Any]],
     bubble_hotspots: list[dict[str, Any]],
     native_bubble_hotspots: list[dict[str, Any]] | None = None,
+    system_telemetry: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
 
@@ -1264,6 +1458,12 @@ def _generate_diagnostics(
                 "No Metal command buffers were recorded. If the target binary is hardened-signed "
                 "(macOS strips DYLD_INSERT_LIBRARIES), use `msight record --backend xctrace` instead."
             ),
+            "observed_metric": "0 CBs",
+            "evidence": "0 Metal command buffers recorded in trace.",
+            "confidence": "high",
+            "possible_cause": "Target binary is hardened-signed (DYLD stripped), uses CPU-only execution, or capture remained paused.",
+            "suggested_optimization": "Re-run with `--backend xctrace` for hardened binaries or verify capture was unpaused.",
+            "assumptions": "DYLD_INSERT_LIBRARIES requires adhoc or non-hardened binaries on macOS.",
         })
         return findings
 
@@ -1448,6 +1648,61 @@ def _generate_diagnostics(
             ),
         })
 
+    if system_telemetry:
+        th_code = system_telemetry.get("thermal_state_code")
+        if th_code is not None and th_code >= 2:
+            findings.append({
+                "severity": "critical" if th_code >= 3 else "warning",
+                "code": "THERMAL_THROTTLING",
+                "title": f"Apple Silicon Thermal Throttling ({system_telemetry.get('thermal_state_peak')})",
+                "metric": f"NSProcessInfo.thermalState = {th_code}",
+                "detail": "macOS reported elevated thermal pressure during profiling; GPU/CPU clocks may be reduced, skewing latency and throughput.",
+                "evidence": f"Peak thermal state: {system_telemetry.get('thermal_state_peak')} (measured via NSProcessInfo.thermalState).",
+                "confidence": "high",
+                "possible_cause": "Sustained high GPU/ANE load or restricted airflow causing macOS thermal management to downclock.",
+                "suggested_optimization": "Allow cooldown between benchmark runs or validate thermal steadiness before A/B comparisons.",
+                "assumptions": "Exact GPU clock frequency in MHz requires privileged powermetrics and is not sampled unprivileged.",
+            })
+        vm_code = system_telemetry.get("vm_pressure_code")
+        if vm_code is not None and vm_code >= 2:
+            findings.append({
+                "severity": "critical" if vm_code >= 4 else "warning",
+                "code": "VM_MEMORY_PRESSURE",
+                "title": f"macOS Unified Memory Pressure ({system_telemetry.get('vm_pressure_peak')})",
+                "metric": f"vm_pressure={vm_code}, pageins={system_telemetry.get('pageins_delta', 0)}",
+                "detail": "macOS VM pressure reached warning/critical levels during GPU execution; unified memory paging severely degrades decode latency.",
+                "evidence": f"sysctl kern.memorystatus_vm_pressure_level={vm_code}, pageins delta={system_telemetry.get('pageins_delta', 0)}.",
+                "confidence": "high",
+                "possible_cause": "Model weights + KV cache + host apps exceed physical unified RAM.",
+                "suggested_optimization": "Lower KV cache budget, reduce max context/batch size, or use a more compact quantization.",
+                "assumptions": "VM pressure reflects system-wide unified memory, including background applications.",
+            })
+
+    # Ensure every diagnostic carries structured 6-field evidence metadata
+    _DEFAULT_CONF = {
+        "GPU_STARVATION": ("high", "Host CPU submission delay or synchronous waits starve the Metal GPU queue.", "Pipeline next step encoding asynchronously before waiting on previous step.", "Measured via hardware GPU timestamps vs CPU commit timestamps."),
+        "SYNC_STALLS": ("high", "Frequent waitUntilCompleted/waitUntilScheduled calls drain the GPU pipeline.", "Double-buffer command buffers and only synchronize at token/host-readback boundaries.", "Measured on CLOCK_UPTIME_RAW via post-wait sync records."),
+        "HIGH_REGISTER_PRESSURE": ("medium", "High per-thread register usage causes the Metal compiler to cap threads/threadgroup.", "Reduce live accumulators, tile sizes, or loop unrolling to raise SIMDgroup residency.", "Derived from compiler maxTotalThreadsPerThreadgroup; actual hardware achieved occupancy is not exposed via public Metal."),
+        "MICRO_KERNELS": ("high", "High ratio of short (<20 µs) kernels amplifies command-encoding and DRAM round-trip overhead.", "Fuse adjacent elementwise/norm/activation ops into single compute kernels.", "Measured via hardware per-dispatch timestamps."),
+        "SCALAR_DISPATCHES": ("high", "Dispatches with <32 threads under-utilize Apple's 32-lane SIMD groups.", "Batch small scalar ops or keep tiny control updates on CPU/fused kernels.", "Derived from exact dispatch thread counts vs threadExecutionWidth=32."),
+        "MEMORY_COPY_TAX": ("medium", "Non-compute copy/transpose/scatter/blit ops consume substantial GPU time.", "Use contiguous KV layouts, in-place projections, or zero-copy views.", "Based on kernel name classification and GPU execution time."),
+        "ALLOC_CHURN": ("high", "Repeated runtime Metal buffer allocations incur page-table and allocator overhead.", "Pre-allocate static MTLHeap arenas or reuse scratch buffers across steps.", "Measured directly from hooked MTLDevice/MTLHeap buffer allocation calls."),
+    }
+    for f in findings:
+        if "confidence" not in f:
+            conf, cause, opt, assump = _DEFAULT_CONF.get(
+                f.get("code", ""),
+                ("medium", "Observed pipeline or kernel efficiency anomaly.", "Inspect Kernel Details and Timeline around top hotspots.", "See Metric Provenance tags for hardware vs estimated signals."),
+            )
+            f["observed_metric"] = f.get("metric", "")
+            f["evidence"] = f.get("detail", "")
+            f["confidence"] = conf
+            f["possible_cause"] = cause
+            f["suggested_optimization"] = opt
+            f["assumptions"] = assump
+        elif "observed_metric" not in f:
+            f["observed_metric"] = f.get("metric", "")
+
     return findings
 
 
@@ -1577,11 +1832,41 @@ def diff_traces(analysis_a: dict[str, Any], analysis_b: dict[str, Any]) -> dict[
             f"{ob['peak_dev_alloc_mb']:.1f} MB ({ob['alloc_count']} allocs / {ob['free_count']} frees)."
         )
 
+    # Per-kernel comparison across captures (Trace A vs Trace B)
+    ka_map = {k["name"]: k for k in analysis_a.get("kernels") or ()}
+    kb_map = {k["name"]: k for k in analysis_b.get("kernels") or ()}
+    all_knames = sorted(
+        set(ka_map.keys()) | set(kb_map.keys()),
+        key=lambda n: abs(ka_map.get(n, {}).get("total_ms", 0.0) - kb_map.get(n, {}).get("total_ms", 0.0)),
+        reverse=True,
+    )
+    kernel_diffs: list[dict[str, Any]] = []
+    for kname in all_knames[:60]:
+        ka = ka_map.get(kname)
+        kb = kb_map.get(kname)
+        a_ms = ka["total_ms"] if ka else 0.0
+        b_ms = kb["total_ms"] if kb else 0.0
+        a_avg = ka["avg_us"] if ka else 0.0
+        b_avg = kb["avg_us"] if kb else 0.0
+        kernel_diffs.append({
+            "name": kname,
+            "category": (ka or kb)["category"],
+            "a_ms": round(a_ms, 4),
+            "b_ms": round(b_ms, 4),
+            "delta_ms": round(a_ms - b_ms, 4),
+            "a_calls": ka["calls"] if ka else 0,
+            "b_calls": kb["calls"] if kb else 0,
+            "a_avg_us": round(a_avg, 2),
+            "b_avg_us": round(b_avg, 2),
+            "speedup_b_over_a": round(a_avg / b_avg, 2) if (a_avg > 0 and b_avg > 0) else None,
+        })
+
     return {
         "name_a": oa["name"],
         "name_b": ob["name"],
         "metrics": metric_rows,
         "categories": category_rows,
+        "kernel_diffs": kernel_diffs,
         "takeaways": takeaways,
     }
 

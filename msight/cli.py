@@ -18,6 +18,7 @@ from typing import Any
 from .analyzer import analyze_trace, diff_traces
 from .banner import print_banner, render_pipeline_bar
 from .check import run_correctness_check
+from .microbench import run_microbench
 from .server import serve_ui
 from .telemetry import TELEMETRY_DYLIB, TelemetrySampler
 from .trace import export_perfetto, import_xctrace, load_trace
@@ -88,15 +89,38 @@ def cmd_check(args: argparse.Namespace) -> int:
     dylib = ensure_native_built()
     print("[msight check] Running P0 Metal measurement correctness & hardware self-validation...", file=sys.stderr)
     all_ok, checks = run_correctness_check(dylib)
-    print("=" * 90)
+    print("=" * 94)
     print(" msight P0 Measurement Correctness & Self-Validation Report")
-    print("=" * 90)
+    print("=" * 94)
     for c in checks:
         badge = "PASS" if c["ok"] else "FAIL"
         print(f"  [{badge}] {c['name']:<52} — {c['detail']}")
-    print("=" * 90)
+    print("=" * 94)
     print("  Result:", "ALL CHECKS PASSED" if all_ok else "SOME CHECKS FAILED")
     return 0 if all_ok else 1
+
+
+def cmd_microbench(args: argparse.Namespace) -> int:
+    dylib = ensure_native_built()
+    print(f"[msight microbench] Compiling & running deterministic Apple Silicon Metal microbenchmarks ({args.iters} iters)...", file=sys.stderr)
+    res = run_microbench(dylib, iters=args.iters)
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    chip = res["chip"]
+    print("=" * 94)
+    print(f" msight Deterministic Metal Microbenchmarks — {res['device']} (Spec: {chip['peak_bw_gbs']:.1f} GB/s · {chip['peak_fp16_tflops']:.1f} FP16 TFLOPS)")
+    print("=" * 94)
+    print(f"  {'Benchmark':<32} {'P50 (µs)':>10} {'P95 (µs)':>10} {'Measured':>12} {'Unit':<12} {'MaxTG':>6}")
+    print("  " + "-" * 86)
+    for r in res["benchmarks"]:
+        mtg = str(r["max_tg"]) if r["max_tg"] else "n/a"
+        print(f"  {r['label']:<32} {r['p50_us']:10.1f} {r['p95_us']:10.1f} {r['rate']:12.2f} {r['unit']:<12} {mtg:>6}")
+    print("\n[Instrumentation Overhead & System Floor]")
+    print(f"  Baseline vs msight Wall : {res['baseline_wall_ms']:.2f} ms vs {res['instrumented_wall_ms']:.2f} ms ({res['overhead_pct']:+.2f}% overhead)")
+    print(f"  Avg Queue Latency       : {res['avg_queue_lat_us']:.1f} µs   |   Avg Sync Wait: {res['avg_sync_wait_us']:.1f} µs   |   Clock Drift: {res['clock_drift_us']:.2f} µs")
+    print("")
+    return 0
 
 
 def cmd_record(args: argparse.Namespace) -> int:
@@ -826,6 +850,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("check", help="Run P0 measurement correctness & hardware self-validation suite on your GPU")
     sp.set_defaults(func=cmd_check)
+
+    sp = sub.add_parser("microbench", help="Run deterministic Metal GPU bandwidth, FLOPS, GEMM, GEMV & overhead microbenchmarks")
+    sp.add_argument("--iters", type=int, default=8, help="Iterations per microbenchmark (default 8)")
+    sp.add_argument("--json", action="store_true", help="Output raw JSON")
+    sp.set_defaults(func=cmd_microbench)
 
     sp = sub.add_parser("record", help="Profile a Metal process (or server) via DYLD interposition or xctrace")
     sp.add_argument("-o", "--output", required=True, help="Output trace directory (e.g. traces/vllm)")
