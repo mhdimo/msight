@@ -118,10 +118,14 @@ function switchDock(dockId) {
   for (const b of document.querySelectorAll(".dock-tab")) {
     b.classList.toggle("active", b.dataset.dock === dockId);
   }
-  for (const id of ["kernels", "diagnostics", "stacks", "categories"]) {
+  for (const id of ["kernels", "memory3d", "diagnostics", "stacks", "categories"]) {
     document.getElementById(`dock-${id}`).classList.toggle("hidden", id !== dockId);
   }
   document.getElementById("kernel-tools").classList.toggle("hidden", dockId !== "kernels");
+  if (dockId === "memory3d") {
+    renderMem3DLegend(activePayload());
+    drawMem3D();
+  }
 }
 
 function renderAll() {
@@ -941,8 +945,13 @@ function bindControls() {
   }
 
   window.addEventListener("resize", () => {
-    if (STATE.activeView !== "diff") drawTimeline();
+    if (STATE.activeView !== "diff") {
+      drawTimeline();
+      if (STATE.activeDock === "memory3d") drawMem3D();
+    }
   });
+
+  bindMem3DControls();
 }
 
 /* ============================================================================
@@ -1046,6 +1055,393 @@ function renderDiffView() {
         })
         .join("")}
     </tbody>`;
+}
+
+/* ============================================================================
+ * 3D GPU Memory & Acceleration Structure Explorer (Nsight Graphics Style)
+ * ============================================================================ */
+
+const MEM3D_COLORS = {
+  "Accel Structure": { top: "#c79a38", front: "#9e7724", side: "#755718", edge: "#e8be61" },
+  "MTLHeap Arena": { top: "#76b900", front: "#598c00", side: "#3e6300", edge: "#9de026" },
+  "Weights / Large": { top: "#4f8c66", front: "#3b6b4d", side: "#2a4f38", edge: "#73b88d" },
+  "KV / Medium": { top: "#8c6bb1", front: "#6b4f8c", side: "#4e3966", edge: "#b190d6" },
+  "Scratch / Transient": { top: "#c0564b", front: "#963f36", side: "#6e2c25", edge: "#e37b70" },
+  "Small / Fragmented": { top: "#6e7b85", front: "#525d66", side: "#3b434a", edge: "#93a2ad" },
+};
+
+const MEM3D = {
+  yaw: -0.68,
+  pitch: 0.48,
+  zoom: 1.0,
+  panX: 0,
+  panY: 0,
+  layout: "gpu_addr",
+  wireframe: false,
+  hiddenCats: new Set(),
+  selectedId: null,
+  hoverId: null,
+  dragging: false,
+  panning: false,
+  lastX: 0,
+  lastY: 0,
+  hitPolys: [],
+};
+
+function project3D(x, y, z, cx, cy, scale) {
+  const cyaw = Math.cos(MEM3D.yaw), syaw = Math.sin(MEM3D.yaw);
+  const cp = Math.cos(MEM3D.pitch), sp = Math.sin(MEM3D.pitch);
+
+  // Rotate around Y (yaw)
+  const rx = x * cyaw - z * syaw;
+  const rz1 = x * syaw + z * cyaw;
+  // Rotate around X (pitch)
+  const ry = y * cp - rz1 * sp;
+  const rz = y * sp + rz1 * cp;
+
+  const camDist = 3.4;
+  const persp = camDist / Math.max(0.4, camDist - rz * 0.45);
+  return {
+    sx: cx + MEM3D.panX + rx * scale * persp,
+    sy: cy + MEM3D.panY - ry * scale * persp,
+    depth: rz,
+  };
+}
+
+function pointInPoly(px, py, pts) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const xi = pts[i].sx, yi = pts[i].sy;
+    const xj = pts[j].sx, yj = pts[j].sy;
+    const intersect = (yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-9) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function renderMem3DLegend(p) {
+  if (!p) return;
+  const blocks = p.timeline.memory_blocks || [];
+  const counts = {};
+  const mbs = {};
+  for (const b of blocks) {
+    counts[b.cat] = (counts[b.cat] || 0) + 1;
+    mbs[b.cat] = (mbs[b.cat] || 0) + b.mb;
+  }
+  const el = document.getElementById("mem3d-legend");
+  el.innerHTML = Object.keys(MEM3D_COLORS)
+    .map((cat) => {
+      const col = MEM3D_COLORS[cat].top;
+      const cnt = counts[cat] || 0;
+      const mb = (mbs[cat] || 0).toFixed(1);
+      const dim = MEM3D.hiddenCats.has(cat) ? "dimmed" : "";
+      return `<button class="mem3d-chip ${dim}" data-mcat="${esc(cat)}"><span class="swatch" style="background:${col}"></span>${esc(cat)} (${cnt} · ${mb} MB)</button>`;
+    })
+    .join("");
+
+  for (const btn of el.querySelectorAll(".mem3d-chip")) {
+    btn.addEventListener("click", () => {
+      const c = btn.dataset.mcat;
+      if (MEM3D.hiddenCats.has(c)) MEM3D.hiddenCats.delete(c);
+      else MEM3D.hiddenCats.add(c);
+      renderMem3DLegend(p);
+      drawMem3D();
+    });
+  }
+}
+
+function drawMem3D() {
+  const p = activePayload();
+  if (!p) return;
+  const canvas = document.getElementById("mem3d-canvas");
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  const W = rect.width;
+  const H = 480;
+  canvas.width = Math.floor(W * dpr);
+  canvas.height = Math.floor(H * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+
+  ctx.fillStyle = "#131313";
+  ctx.fillRect(0, 0, W, H);
+
+  const allBlocks = p.timeline.memory_blocks || [];
+  const blocks = allBlocks.filter((b) => !MEM3D.hiddenCats.has(b.cat));
+  const spanMs = Math.max(0.01, p.timeline.span_ms || 1);
+  const accelCount = allBlocks.filter((b) => b.cat === "Accel Structure").length;
+  const heapCount = allBlocks.filter((b) => b.cat === "MTLHeap Arena").length;
+  const freedCount = allBlocks.filter((b) => b.freed).length;
+
+  document.getElementById("mem3d-stats").textContent =
+    `${blocks.length}/${allBlocks.length} blocks · ${heapCount} heaps · ${accelCount} accel structs · ${freedCount} freed`;
+
+  const cx = W * 0.5;
+  const cy = H * 0.57;
+  const scale = Math.min(W, H) * 0.36 * MEM3D.zoom;
+
+  // Ground grid plane (y = 0, x in [-1, 1], z in [-1, 1])
+  ctx.strokeStyle = "#252525";
+  ctx.lineWidth = 1;
+  for (let i = -5; i <= 5; i++) {
+    const t = i / 5;
+    const a1 = project3D(t, 0, -1, cx, cy, scale);
+    const a2 = project3D(t, 0, 1, cx, cy, scale);
+    ctx.beginPath();
+    ctx.moveTo(a1.sx, a1.sy);
+    ctx.lineTo(a2.sx, a2.sy);
+    ctx.stroke();
+
+    const b1 = project3D(-1, 0, t, cx, cy, scale);
+    const b2 = project3D(1, 0, t, cx, cy, scale);
+    ctx.beginPath();
+    ctx.moveTo(b1.sx, b1.sy);
+    ctx.lineTo(b2.sx, b2.sy);
+    ctx.stroke();
+  }
+
+  // Axes
+  const o = project3D(-1, 0, -1, cx, cy, scale);
+  const ax = project3D(1.12, 0, -1, cx, cy, scale);
+  const ay = project3D(-1, 1.05, -1, cx, cy, scale);
+  const az = project3D(-1, 0, 1.12, cx, cy, scale);
+
+  const drawAxis = (end, col, lbl) => {
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(o.sx, o.sy);
+    ctx.lineTo(end.sx, end.sy);
+    ctx.stroke();
+    ctx.font = "600 10.5px ui-monospace, monospace";
+    ctx.fillStyle = col;
+    ctx.fillText(lbl, end.sx + 4, end.sy + 3);
+  };
+  const xLabel =
+    MEM3D.layout === "gpu_addr"
+      ? "X: GPU VA Space"
+      : MEM3D.layout === "category"
+      ? "X: Memory Class"
+      : "X: Alloc Order";
+  drawAxis(ax, "#b8b8b8", xLabel);
+  drawAxis(ay, "#76b900", "Y: Size (log MB)");
+  drawAxis(az, "#9e7cc4", `Z: Lifetime (0..${fmtMs(spanMs)})`);
+  ctx.lineWidth = 1;
+
+  if (!blocks.length) {
+    ctx.font = "600 12px ui-monospace, monospace";
+    ctx.fillStyle = "#777";
+    ctx.fillText("No Metal memory allocations captured in this trace.", cx - 180, cy - 20);
+    MEM3D.hitPolys = [];
+    return;
+  }
+
+  // Order blocks along X-axis
+  const ordered = [...blocks];
+  const catOrder = Object.keys(MEM3D_COLORS);
+  if (MEM3D.layout === "gpu_addr") {
+    ordered.sort((a, b) => (a.gpu_addr || a.id) - (b.gpu_addr || b.id));
+  } else if (MEM3D.layout === "category") {
+    ordered.sort((a, b) => catOrder.indexOf(a.cat) - catOrder.indexOf(b.cat) || b.bytes - a.bytes);
+  } else {
+    ordered.sort((a, b) => a.start_ms - b.start_ms || a.id - b.id);
+  }
+
+  const maxLogSize = Math.max(1, ...ordered.map((b) => Math.log10(Math.max(1024, b.bytes)) - 3));
+  const n = ordered.length;
+  const slotW = Math.min(0.14, 1.85 / Math.max(1, n));
+  const halfW = Math.max(0.006, slotW * 0.42);
+
+  // Build 3D prism geometry for each memory block & sort back-to-front
+  const prisms = [];
+  for (let i = 0; i < n; i++) {
+    const b = ordered[i];
+    const xCenter = n === 1 ? 0 : -0.92 + (i / (n - 1)) * 1.84;
+    const h = Math.max(0.04, ((Math.log10(Math.max(1024, b.bytes)) - 3) / maxLogSize) * 0.92);
+    const z0 = -0.95 + (b.start_ms / spanMs) * 1.9;
+    const z1 = Math.max(z0 + 0.035, -0.95 + (b.end_ms / spanMs) * 1.9);
+
+    const x0 = xCenter - halfW;
+    const x1 = xCenter + halfW;
+    const centerP = project3D(xCenter, h * 0.5, (z0 + z1) * 0.5, cx, cy, scale);
+    prisms.push({ b, x0, x1, y0: 0, y1: h, z0, z1, depth: centerP.depth });
+  }
+  prisms.sort((a, b) => a.depth - b.depth);
+
+  MEM3D.hitPolys = [];
+
+  for (const pr of prisms) {
+    const { b, x0, x1, y0, y1, z0, z1 } = pr;
+    const pal = MEM3D_COLORS[b.cat] || MEM3D_COLORS["Small / Fragmented"];
+    const isSel = b.id === MEM3D.selectedId || b.id === MEM3D.hoverId;
+
+    // 8 corners
+    const p000 = project3D(x0, y0, z0, cx, cy, scale);
+    const p100 = project3D(x1, y0, z0, cx, cy, scale);
+    const p101 = project3D(x1, y0, z1, cx, cy, scale);
+    const p001 = project3D(x0, y0, z1, cx, cy, scale);
+    const p010 = project3D(x0, y1, z0, cx, cy, scale);
+    const p110 = project3D(x1, y1, z0, cx, cy, scale);
+    const p111 = project3D(x1, y1, z1, cx, cy, scale);
+    const p011 = project3D(x0, y1, z1, cx, cy, scale);
+
+    // Choose visible side & front faces based on camera yaw
+    const sy = Math.sin(MEM3D.yaw);
+    const cyw = Math.cos(MEM3D.yaw);
+    const sideFace = sy >= 0 ? [p000, p001, p011, p010] : [p100, p101, p111, p110];
+    const frontFace = cyw >= 0 ? [p001, p101, p111, p011] : [p000, p100, p110, p010];
+    const topFace = [p010, p110, p111, p011];
+
+    const drawFace = (pts, fill) => {
+      ctx.beginPath();
+      ctx.moveTo(pts[0].sx, pts[0].sy);
+      for (let k = 1; k < pts.length; k++) ctx.lineTo(pts[k].sx, pts[k].sy);
+      ctx.closePath();
+      if (!MEM3D.wireframe) {
+        ctx.fillStyle = fill;
+        ctx.fill();
+      } else {
+        ctx.fillStyle = fill;
+        ctx.globalAlpha = 0.14;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+      ctx.strokeStyle = isSel ? "#ffffff" : MEM3D.wireframe ? pal.edge : "rgba(0,0,0,0.5)";
+      ctx.lineWidth = isSel ? 1.6 : 0.8;
+      ctx.stroke();
+    };
+
+    drawFace(sideFace, pal.side);
+    drawFace(frontFace, pal.front);
+    drawFace(topFace, pal.top);
+
+    MEM3D.hitPolys.push({ b, faces: [topFace, frontFace, sideFace] });
+  }
+  ctx.lineWidth = 1;
+}
+
+function formatMemBlock(b) {
+  const status = b.freed ? `FREED @ ${fmtMs(b.end_ms)} (life ${fmtMs(b.lifetime_ms)})` : `LIVE (retained through trace end)`;
+  return `[${b.cat}] Buffer #${b.id}  (${b.kind} · ${b.mode})\nGPU Virtual Address: ${b.gpu_addr_hex}  Size: ${b.mb.toFixed(3)} MB (${fmtInt(b.bytes)} B)\nAllocated @ ${fmtMs(b.start_ms)}  Status: ${status}`;
+}
+
+function bindMem3DControls() {
+  const canvas = document.getElementById("mem3d-canvas");
+  const tooltip = document.getElementById("mem3d-tooltip");
+  const inspector = document.getElementById("mem3d-inspector");
+  if (!canvas) return;
+
+  document.getElementById("mem3d-layout").addEventListener("change", (ev) => {
+    MEM3D.layout = ev.target.value;
+    drawMem3D();
+  });
+
+  for (const btn of document.querySelectorAll("[data-cam]")) {
+    btn.addEventListener("click", () => {
+      const m = btn.dataset.cam;
+      MEM3D.panX = 0;
+      MEM3D.panY = 0;
+      MEM3D.zoom = 1.0;
+      if (m === "iso") { MEM3D.yaw = -0.68; MEM3D.pitch = 0.48; }
+      else if (m === "top") { MEM3D.yaw = 0.0; MEM3D.pitch = 1.45; }
+      else if (m === "front") { MEM3D.yaw = 0.0; MEM3D.pitch = 0.08; }
+      drawMem3D();
+    });
+  }
+
+  const wireBtn = document.getElementById("btn-mem3d-wire");
+  wireBtn.addEventListener("click", () => {
+    MEM3D.wireframe = !MEM3D.wireframe;
+    wireBtn.classList.toggle("active-toggle", MEM3D.wireframe);
+    drawMem3D();
+  });
+
+  canvas.addEventListener("wheel", (ev) => {
+    ev.preventDefault();
+    MEM3D.zoom = Math.max(0.35, Math.min(4.0, MEM3D.zoom * (ev.deltaY > 0 ? 0.9 : 1.1)));
+    drawMem3D();
+  }, { passive: false });
+
+  canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
+
+  canvas.addEventListener("mousedown", (ev) => {
+    MEM3D.dragging = true;
+    MEM3D.panning = ev.shiftKey || ev.button === 2;
+    MEM3D.lastX = ev.clientX;
+    MEM3D.lastY = ev.clientY;
+  });
+
+  window.addEventListener("mouseup", () => {
+    MEM3D.dragging = false;
+    MEM3D.panning = false;
+  });
+
+  const hit3D = (mx, my) => {
+    for (let i = MEM3D.hitPolys.length - 1; i >= 0; i--) {
+      const hp = MEM3D.hitPolys[i];
+      for (const face of hp.faces) {
+        if (pointInPoly(mx, my, face)) return hp.b;
+      }
+    }
+    return null;
+  };
+
+  canvas.addEventListener("mousemove", (ev) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = ev.clientX - rect.left;
+    const my = ev.clientY - rect.top;
+
+    if (MEM3D.dragging) {
+      const dx = ev.clientX - MEM3D.lastX;
+      const dy = ev.clientY - MEM3D.lastY;
+      MEM3D.lastX = ev.clientX;
+      MEM3D.lastY = ev.clientY;
+      if (MEM3D.panning) {
+        MEM3D.panX += dx;
+        MEM3D.panY += dy;
+      } else {
+        MEM3D.yaw += dx * 0.009;
+        MEM3D.pitch = Math.max(0.04, Math.min(1.52, MEM3D.pitch + dy * 0.008));
+      }
+      tooltip.classList.add("hidden");
+      drawMem3D();
+      return;
+    }
+
+    const hit = hit3D(mx, my);
+    const nextHover = hit ? hit.id : null;
+    if (nextHover !== MEM3D.hoverId) {
+      MEM3D.hoverId = nextHover;
+      drawMem3D();
+    }
+    if (hit) {
+      tooltip.textContent = formatMemBlock(hit);
+      tooltip.classList.remove("hidden");
+      tooltip.style.left = `${Math.max(8, Math.min(rect.width - 360, mx + 14))}px`;
+      tooltip.style.top = `${Math.max(8, my - 10)}px`;
+    } else {
+      tooltip.classList.add("hidden");
+    }
+  });
+
+  canvas.addEventListener("mouseleave", () => {
+    MEM3D.hoverId = null;
+    tooltip.classList.add("hidden");
+    drawMem3D();
+  });
+
+  canvas.addEventListener("click", (ev) => {
+    const rect = canvas.getBoundingClientRect();
+    const hit = hit3D(ev.clientX - rect.left, ev.clientY - rect.top);
+    if (hit) {
+      MEM3D.selectedId = hit.id;
+      inspector.textContent = formatMemBlock(hit);
+      drawMem3D();
+    }
+  });
 }
 
 init();

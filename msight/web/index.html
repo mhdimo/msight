@@ -54,6 +54,7 @@
       <div class="dock-header">
         <div class="dock-tabs" id="dock-tabs">
           <button class="dock-tab active" data-dock="kernels">GPU Kernels (Compute Summary)</button>
+          <button class="dock-tab" data-dock="memory3d">3D Memory &amp; Accel Structure</button>
           <button class="dock-tab" data-dock="diagnostics">Diagnostics &amp; Bottlenecks</button>
           <button class="dock-tab" data-dock="stacks">CPU Bubble Call Stacks</button>
           <button class="dock-tab" data-dock="categories">Operator Breakdown</button>
@@ -87,7 +88,36 @@
         </div>
       </div>
 
-      <!-- Dock 2: Diagnostics -->
+      <!-- Dock 2: 3D Memory & Acceleration Structure View -->
+      <div id="dock-memory3d" class="dock-body hidden">
+        <div class="mem3d-toolbar">
+          <div class="mem3d-left">
+            <span class="pane-title">3D GPU MEMORY &amp; ACCELERATION STRUCTURE</span>
+            <span id="mem3d-stats" class="mono-dim"></span>
+          </div>
+          <div class="mem3d-controls">
+            <select id="mem3d-layout" class="tool-select">
+              <option value="gpu_addr">X-Axis: GPU Virtual Address</option>
+              <option value="category">X-Axis: Memory Class</option>
+              <option value="order">X-Axis: Allocation Order</option>
+            </select>
+            <button class="tool-btn" data-cam="iso">Isometric</button>
+            <button class="tool-btn" data-cam="top">Top (VA × Time)</button>
+            <button class="tool-btn" data-cam="front">Front (Size)</button>
+            <button id="btn-mem3d-wire" class="tool-btn">Wireframe</button>
+          </div>
+        </div>
+        <div class="mem3d-legend" id="mem3d-legend"></div>
+        <div class="mem3d-wrap">
+          <canvas id="mem3d-canvas"></canvas>
+          <div id="mem3d-tooltip" class="tooltip hidden"></div>
+        </div>
+        <div id="mem3d-inspector" class="inspector-bar">
+          <span class="mono-dim">Drag to 3D orbit · Scroll to zoom · Shift+Drag to pan · Click any 3D memory slab or acceleration structure to inspect GPU virtual address &amp; lifetime.</span>
+        </div>
+      </div>
+
+      <!-- Dock 3: Diagnostics -->
       <div id="dock-diagnostics" class="dock-body hidden">
         <div id="diagnostics-list" class="diag-list"></div>
       </div>

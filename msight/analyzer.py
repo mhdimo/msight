@@ -1098,6 +1098,76 @@ def build_ui_payload(bundle: TraceBundle, analysis: dict[str, Any], max_timeline
         if t0 <= int(tm.get("ts_ns", 0)) <= t_end
     ]
 
+    # Reconstruct 3D Memory & Acceleration Structure blocks (alloc <-> free paired by buf_id)
+    free_by_buf: dict[tuple[int, int], int] = {}
+    for fr in bundle.frees:
+        bid = int(fr.get("buf_id", 0))
+        if bid > 0:
+            free_by_buf[(int(fr.get("pid", 0)), bid)] = int(fr.get("ts_ns", 0))
+
+    raw_blocks: list[dict[str, Any]] = []
+    for idx, al in enumerate(bundle.allocs):
+        pid = int(al.get("pid", 0))
+        bid = int(al.get("buf_id", 0)) or (idx + 1)
+        ts_a = int(al.get("ts_ns", 0))
+        if ts_a <= 0:
+            continue
+        ts_f = free_by_buf.get((pid, bid), 0)
+        freed = ts_f > ts_a
+        s_ms = max(0.0, ms(ts_a))
+        e_ms = min(span_ms, ms(ts_f)) if freed else span_ms
+        if e_ms < s_ms:
+            e_ms = s_ms
+        life_ms = max(0.0, e_ms - s_ms)
+        b_bytes = int(al.get("bytes", 0))
+        mb = b_bytes / (1024 * 1024)
+        kind = str(al.get("kind", "empty"))
+        mode = str(al.get("mode", "shared"))
+        gpu_addr = int(al.get("gpu_addr", 0))
+
+        if kind == "accel_struct":
+            mcat = "Accel Structure"
+        elif kind == "heap":
+            mcat = "MTLHeap Arena"
+        elif mb >= 32.0:
+            mcat = "Weights / Large"
+        elif freed and life_ms < span_ms * 0.35:
+            mcat = "Scratch / Transient"
+        elif mb >= 1.0:
+            mcat = "KV / Medium"
+        else:
+            mcat = "Small / Fragmented"
+
+        raw_blocks.append({
+            "id": bid,
+            "pid": pid,
+            "gpu_addr": gpu_addr,
+            "gpu_addr_hex": f"0x{gpu_addr:x}" if gpu_addr > 0 else "n/a",
+            "bytes": b_bytes,
+            "mb": round(mb, 4),
+            "mode": mode,
+            "kind": kind,
+            "cat": mcat,
+            "start_ms": round(s_ms, 4),
+            "end_ms": round(e_ms, 4),
+            "lifetime_ms": round(life_ms, 4),
+            "freed": freed,
+        })
+
+    # Keep top 1200 blocks (prioritizing accel structs, heaps, and largest allocations) for crisp 60fps 3D view
+    if len(raw_blocks) > 1200:
+        priority = sorted(
+            raw_blocks,
+            key=lambda b: (
+                2 if b["cat"] == "Accel Structure" else (1 if b["cat"] == "MTLHeap Arena" else 0),
+                b["bytes"],
+            ),
+            reverse=True,
+        )
+        memory_blocks = priority[:1200]
+    else:
+        memory_blocks = raw_blocks
+
     return {
         "analysis": analysis,
         "timeline": {
@@ -1110,6 +1180,7 @@ def build_ui_payload(bundle: TraceBundle, analysis: dict[str, Any], max_timeline
             "stack_pts": stack_pts,
             "vram_series": vram_series,
             "telem_series": telem_series,
+            "memory_blocks": memory_blocks,
             "truncated": len(bundle.command_buffers) > max_timeline_items or len(bundle.encoders) > max_timeline_items,
         },
         "category_colors": CATEGORY_COLORS,

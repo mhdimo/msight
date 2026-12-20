@@ -1,4 +1,4 @@
-"""ANSI-aware ASCII art banner (Apple Silicon GPU model + msight wordmark) and terminal bars."""
+"""Clean monochrome / Nsight-green ASCII banner and terminal pipeline bar."""
 
 from __future__ import annotations
 
@@ -7,15 +7,10 @@ import sys
 
 _RESET = "\033[0m"
 _BOLD = "\033[1m"
-_DIM = "\033[2m"
-_CYAN = "\033[38;5;39m"
-_BLUE = "\033[38;5;75m"
-_INDIGO = "\033[38;5;105m"
-_PURPLE = "\033[38;5;141m"
-_GREEN = "\033[38;5;42m"
-_RED = "\033[38;5;203m"
-_AMBER = "\033[38;5;214m"
-_SLATE = "\033[38;5;245m"
+_NSIGHT_GREEN = "\033[38;5;112m"
+_RED = "\033[38;5;167m"
+_AMBER = "\033[38;5;179m"
+_DIM = "\033[38;5;244m"
 
 
 def use_color(stream=None) -> bool:
@@ -30,37 +25,20 @@ def use_color(stream=None) -> bool:
 
 def render_banner(version: str = "0.1.0", color: bool | None = None, stream=None) -> str:
     c = use_color(stream) if color is None else color
-    chip = [
-        "    ┌─────────────────┐",
-        "    │ ╔═════════════╗ │",
-        "   ═┤ ║ ▓▓ APPLE ▓▓ ║ ├─═",
-        "   ═┤ ║ ▒▒ METAL ▒▒ ║ ├─═",
-        "   ═┤ ║ ░░  GPU  ░░ ║ ├─═",
-        "    │ ╚═════════════╝ │",
-        "    └─┬─┬─┬─┬─┬─┬─┬─┬─┘",
-    ]
-    word = [
+    art = [
         "███╗   ███╗███████╗██╗ ██████╗ ██╗  ██╗████████╗",
         "████╗ ████║██╔════╝██║██╔════╝ ██║  ██║╚══██╔══╝",
         "██╔████╔██║███████╗██║██║  ███╗███████║   ██║   ",
         "██║╚██╔╝██║╚════██║██║██║   ██║██╔══██║   ██║   ",
         "██║ ╚═╝ ██║███████║██║╚██████╔╝██║  ██║   ██║   ",
         "╚═╝     ╚═╝╚══════╝╚═╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝   ",
-        f"Metal GPU Systems & Compute Profiler  v{version}",
     ]
-    grad = [_CYAN, _CYAN, _BLUE, _INDIGO, _PURPLE, _SLATE, _SLATE]
-
-    lines = []
-    for i in range(len(chip)):
-        if c:
-            chip_col = _PURPLE if i in (2, 3, 4) else _SLATE
-            word_col = grad[i]
-            sep = "   " if i in (0, 1, 5, 6) else " "
-            lines.append(f"{chip_col}{chip[i]}{_RESET}{sep}{_BOLD if i < 5 else ''}{word_col}{word[i]}{_RESET}")
-        else:
-            sep = "   " if i in (0, 1, 5, 6) else " "
-            lines.append(f"{chip[i]}{sep}{word[i]}")
-    return "\n".join(lines)
+    sub = f"Metal GPU Systems & Compute Profiler  v{version}"
+    if c:
+        lines = [f"{_BOLD}{_NSIGHT_GREEN}{line}{_RESET}" for line in art]
+        lines.append(f"{_DIM}{sub}{_RESET}")
+        return "\n".join(lines)
+    return "\n".join(art + [sub])
 
 
 def print_banner(version: str = "0.1.0", stream=None) -> None:
@@ -82,11 +60,11 @@ def render_pipeline_bar(
     d_n = max(0, width - a_n - c_n)
     if c:
         bar = (
-            f"{_GREEN}{'█' * a_n}{_RESET}"
+            f"{_NSIGHT_GREEN}{'█' * a_n}{_RESET}"
             f"{_RED}{'▓' * c_n}{_RESET}"
             f"{_AMBER}{'░' * d_n}{_RESET}"
         )
-        legend = f"{_GREEN}█ Active {active_pct:.1f}%{_RESET}  {_RED}▓ CPU-Starved {cpu_starved_pct:.1f}%{_RESET}  {_AMBER}░ Driver {driver_gap_pct:.1f}%{_RESET}"
+        legend = f"{_NSIGHT_GREEN}█ Active {active_pct:.1f}%{_RESET}  {_RED}▓ CPU-Starved {cpu_starved_pct:.1f}%{_RESET}  {_AMBER}░ Driver {driver_gap_pct:.1f}%{_RESET}"
     else:
         bar = f"{'#' * a_n}{'-' * c_n}{'.' * d_n}"
         legend = f"Active {active_pct:.1f}% | CPU-Starved {cpu_starved_pct:.1f}% | Driver {driver_gap_pct:.1f}%"

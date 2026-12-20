@@ -115,6 +115,7 @@ static _Thread_local int tl_internal_depth = 0;
 static atomic_uint_fast64_t g_next_queue_id = 1;
 static atomic_uint_fast64_t g_next_cb_id = 1;
 static atomic_uint_fast64_t g_next_enc_id = 1;
+static atomic_uint_fast64_t g_next_buf_id = 1;
 static atomic_uint_fast64_t g_events_written = 0;
 static atomic_int_fast64_t g_live_buf_bytes = 0;
 static atomic_int_fast64_t g_live_buf_count = 0;
@@ -322,6 +323,7 @@ static void gputrace_after_cb_commit(void) {
  * ============================================================================ */
 
 @interface MSightBufWatcher : NSObject
+@property (nonatomic, assign) uint64_t bufId;
 @property (nonatomic, assign) uint64_t bytes;
 @end
 
@@ -331,10 +333,10 @@ static void gputrace_after_cb_commit(void) {
     atomic_fetch_sub_explicit(&g_live_buf_count, 1, memory_order_relaxed);
     if (atomic_load_explicit(&g_track_buffers, memory_order_relaxed) && is_capturing()) {
         uint64_t devAlloc = g_primary_device ? (uint64_t)g_primary_device.currentAllocatedSize : 0;
-        char buf[220];
+        char buf[256];
         snprintf(buf, sizeof(buf),
-                 "{\"t\":\"free\",\"pid\":%d,\"ts_ns\":%llu,\"bytes\":%llu,\"dev_alloc_bytes\":%llu}",
-                 (int)getpid(), now_ns(), _bytes, devAlloc);
+                 "{\"t\":\"free\",\"pid\":%d,\"buf_id\":%llu,\"ts_ns\":%llu,\"bytes\":%llu,\"dev_alloc_bytes\":%llu}",
+                 (int)getpid(), _bufId, now_ns(), _bytes, devAlloc);
         write_raw_line(buf);
     }
 }
@@ -517,6 +519,8 @@ static MethodTable tbl_dev_newBuf_len;
 static MethodTable tbl_dev_newBuf_bytes;
 static MethodTable tbl_dev_newBuf_nocopy;
 static MethodTable tbl_dev_newHeap;
+static MethodTable tbl_dev_newAccelSize;
+static MethodTable tbl_dev_newAccelDesc;
 
 static MethodTable tbl_q_cb;
 static MethodTable tbl_q_cbUnretained;
@@ -1129,10 +1133,12 @@ static void tag_pso(id<MTLComputePipelineState> pso, NSString *fnName, NSString 
 
 static void track_buffer_alloc(id<MTLDevice> dev, id bufObj, uint64_t bytes, MTLResourceOptions opts, const char *kind) {
     if (!bufObj) return;
+    uint64_t bufId = atomic_fetch_add_explicit(&g_next_buf_id, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_live_buf_bytes, (int64_t)bytes, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_live_buf_count, 1, memory_order_relaxed);
 
     MSightBufWatcher *w = [MSightBufWatcher new];
+    w.bufId = bufId;
     w.bytes = bytes;
     objc_setAssociatedObject(bufObj, &kMSightBufWatcherKey, w, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
@@ -1145,12 +1151,16 @@ static void track_buffer_alloc(id<MTLDevice> dev, id bufObj, uint64_t bytes, MTL
     else if ((NSUInteger)sm == 1) mode = "managed";
     else if (sm == MTLStorageModeMemoryless) mode = "memoryless";
 
+    uint64_t gpuAddr = 0;
+    if ([bufObj respondsToSelector:@selector(gpuAddress)]) {
+        gpuAddr = ((uint64_t(*)(id, SEL))(void *)objc_msgSend)(bufObj, @selector(gpuAddress));
+    }
     uint64_t devAlloc = dev ? (uint64_t)dev.currentAllocatedSize : 0;
-    char buf[320];
+    char buf[384];
     snprintf(buf, sizeof(buf),
-             "{\"t\":\"alloc\",\"pid\":%d,\"tid\":%llu,\"ts_ns\":%llu,\"bytes\":%llu,"
-             "\"mode\":\"%s\",\"kind\":\"%s\",\"dev_alloc_bytes\":%llu}",
-             (int)getpid(), current_tid(), now_ns(), bytes, mode, kind, devAlloc);
+             "{\"t\":\"alloc\",\"pid\":%d,\"tid\":%llu,\"buf_id\":%llu,\"gpu_addr\":%llu,"
+             "\"ts_ns\":%llu,\"bytes\":%llu,\"mode\":\"%s\",\"kind\":\"%s\",\"dev_alloc_bytes\":%llu}",
+             (int)getpid(), current_tid(), bufId, gpuAddr, now_ns(), bytes, mode, kind, devAlloc);
     write_raw_line(buf);
 }
 
@@ -1265,6 +1275,25 @@ static id my_dev_newHeap(id self, SEL _cmd, MTLHeapDescriptor *desc) {
     id h = ((id(*)(id, SEL, id))orig)(self, _cmd, desc);
     if (h && desc) track_buffer_alloc(self, h, desc.size, desc.resourceOptions, "heap");
     return h;
+}
+
+static id my_dev_newAccelSize(id self, SEL _cmd, NSUInteger size) {
+    IMP orig = table_get(&tbl_dev_newAccelSize, object_getClass(self));
+    id a = ((id(*)(id, SEL, NSUInteger))orig)(self, _cmd, size);
+    if (a) track_buffer_alloc(self, a, size, MTLResourceStorageModePrivate, "accel_struct");
+    return a;
+}
+
+static id my_dev_newAccelDesc(id self, SEL _cmd, MTLAccelerationStructureDescriptor *desc) {
+    IMP orig = table_get(&tbl_dev_newAccelDesc, object_getClass(self));
+    id a = ((id(*)(id, SEL, id))orig)(self, _cmd, desc);
+    if (a) {
+        NSUInteger sz = [a respondsToSelector:@selector(size)]
+            ? ((NSUInteger(*)(id, SEL))(void *)objc_msgSend)(a, @selector(size))
+            : 0;
+        track_buffer_alloc(self, a, sz, MTLResourceStorageModePrivate, "accel_struct");
+    }
+    return a;
 }
 
 /* Metal 4 Device Hooks */
@@ -2037,6 +2066,8 @@ static void hook_device_class(Class cls) {
     swizzle_method(cls, @selector(newBufferWithBytes:length:options:), (IMP)my_dev_newBuf_bytes, &tbl_dev_newBuf_bytes);
     swizzle_method(cls, @selector(newBufferWithBytesNoCopy:length:options:deallocator:), (IMP)my_dev_newBuf_nocopy, &tbl_dev_newBuf_nocopy);
     swizzle_method(cls, @selector(newHeapWithDescriptor:), (IMP)my_dev_newHeap, &tbl_dev_newHeap);
+    swizzle_method(cls, @selector(newAccelerationStructureWithSize:), (IMP)my_dev_newAccelSize, &tbl_dev_newAccelSize);
+    swizzle_method(cls, @selector(newAccelerationStructureWithDescriptor:), (IMP)my_dev_newAccelDesc, &tbl_dev_newAccelDesc);
     /* Metal 4 device factories (silently skipped on macOS < 26) */
     swizzle_method(cls, NSSelectorFromString(@"newMTL4CommandQueue"), (IMP)my_dev_newMTL4Queue, &tbl_dev_newMTL4Queue);
     swizzle_method(cls, NSSelectorFromString(@"newMTL4CommandQueueWithDescriptor:error:"), (IMP)my_dev_newMTL4QueueDesc, &tbl_dev_newMTL4QueueDesc);
