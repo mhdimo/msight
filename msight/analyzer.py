@@ -11,22 +11,63 @@ from typing import Any
 from .trace import TraceBundle
 
 CATEGORY_COLORS: dict[str, str] = {
-    "GEMM / Linear": "#4f8cff",
-    "Quantized MatMul": "#2dd4bf",
-    "Attention / KV": "#a855f7",
-    "Norm (RMS/Layer)": "#f59e0b",
-    "RoPE / PosEmb": "#ec4899",
-    "Activation": "#10b981",
-    "Softmax / Sample": "#f97316",
-    "Reduction": "#06b6d4",
-    "Memory / Copy": "#ef4444",
-    "Quant / Cast": "#84cc16",
-    "Elementwise": "#6366f1",
-    "Blit / DMA": "#f43f5e",
-    "Other / RNG": "#64748b",
+    "GEMM / Linear": "#64d2ff",
+    "Quantized MatMul": "#30d158",
+    "MoE / Experts": "#ff6b35",
+    "Attention / KV": "#bf5af2",
+    "Norm (RMS/Layer)": "#ffd60a",
+    "RoPE / PosEmb": "#ff375f",
+    "Activation": "#5ac8fa",
+    "Softmax / Sample": "#ff9f0a",
+    "Reduction": "#66d4cf",
+    "Memory / Copy": "#ff453a",
+    "Quant / Cast": "#a8e05f",
+    "Elementwise": "#8e8e93",
+    "Blit / DMA": "#ff6961",
+    "Other / RNG": "#636366",
 }
 
+# Published Apple Silicon unified memory bandwidth (GB/s) & FP16 compute (TFLOPS)
+APPLE_SILICON_SPECS: list[tuple[str, float, float]] = [
+    ("M5 Ultra", 1228.0, 120.0),
+    ("M5 Max", 614.0, 60.0),
+    ("M5 Pro", 307.0, 30.0),
+    ("M5", 153.6, 16.0),
+    ("M4 Ultra", 819.0, 64.0),
+    ("M4 Max", 546.0, 32.0),
+    ("M4 Pro", 273.0, 18.0),
+    ("M4", 120.0, 9.2),
+    ("M3 Ultra", 800.0, 54.0),
+    ("M3 Max", 400.0, 28.0),
+    ("M3 Pro", 150.0, 13.0),
+    ("M3", 100.0, 7.1),
+    ("M2 Ultra", 800.0, 27.2),
+    ("M2 Max", 400.0, 13.6),
+    ("M2 Pro", 200.0, 6.8),
+    ("M2", 100.0, 3.6),
+    ("M1 Ultra", 800.0, 21.0),
+    ("M1 Max", 400.0, 10.4),
+    ("M1 Pro", 200.0, 5.2),
+    ("M1", 68.25, 2.6),
+]
+
+
+def detect_chip_spec(device_name: str) -> dict[str, Any]:
+    name = device_name or ""
+    for model, bw, tflops in APPLE_SILICON_SPECS:
+        if model.lower() in name.lower():
+            return {"chip": f"Apple {model}", "peak_bw_gbs": bw, "peak_fp16_tflops": tflops}
+    return {"chip": name or "Apple Silicon", "peak_bw_gbs": 150.0, "peak_fp16_tflops": 12.0}
+
+
 _CATEGORY_RULES: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "MoE / Experts",
+        re.compile(
+            r"(gather_?qmm|gather_?mm|segmented_?mm|moe_|switch_?linear|expert_?gemm|router|top_?k_?gat|grouped_?gemm|grouped_?mm)",
+            re.I,
+        ),
+    ),
     (
         "Attention / KV",
         re.compile(
@@ -440,6 +481,9 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
             cs["bytes"] += bound_bytes
             cs["color"] = CATEGORY_COLORS.get(cat, "#64748b")
 
+    chip_spec = detect_chip_spec(bundle.device)
+    peak_bw_gbs = chip_spec["peak_bw_gbs"]
+
     denom_gpu_us = max(1e-6, total_enc_gpu_us if total_enc_gpu_us > 0 else gpu_active_ns / 1e3)
     kernels_out: list[dict[str, Any]] = []
     for ks in kernel_stats.values():
@@ -452,6 +496,20 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
             if (ks["exact_calls"] > 0 and avg_us > 0.1 and avg_bytes > 0)
             else None
         )
+        bw_eff_pct = (
+            min(100.0, 100.0 * est_bw_gbs / peak_bw_gbs)
+            if (est_bw_gbs is not None and peak_bw_gbs > 0)
+            else None
+        )
+        if ks["exact_calls"] > 0 and avg_us < 20.0:
+            bound_type = "Latency-Bound"
+        elif bw_eff_pct is not None and bw_eff_pct >= 35.0:
+            bound_type = "Bandwidth-Bound"
+        elif ks["category"] in ("GEMM / Linear", "Quantized MatMul", "MoE / Experts", "Attention / KV"):
+            bound_type = "Compute / Under-Util"
+        else:
+            bound_type = "Memory / Overhead"
+
         kernels_out.append({
             "name": ks["name"],
             "category": ks["category"],
@@ -470,6 +528,8 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
             "simd_eff_pct": 100.0 * ks["simd_eff_sum"] / calls if calls else 0.0,
             "avg_bound_mb": avg_bytes / (1024 * 1024),
             "est_bw_gbs": est_bw_gbs,
+            "bw_eff_pct": bw_eff_pct,
+            "bound_type": bound_type,
             "tg_mem_bytes": ks["tg_mem_max"],
             "sample_grid": ks["sample_grid"],
             "sample_tg": ks["sample_tg"],
@@ -602,6 +662,15 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
     }
 
     diagnostics = _generate_diagnostics(overview, categories_out, kernels_out, bubbles, bubble_hotspots)
+    llm_analysis = _analyze_llm_inference(
+        bundle=bundle,
+        overview=overview,
+        merged_gpu=merged_gpu,
+        cb_by_gpu_start=cb_by_gpu_start,
+        categories=categories_out,
+        kernels=kernels_out,
+        chip_spec=chip_spec,
+    )
 
     return {
         "overview": overview,
@@ -612,6 +681,268 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
         "cpu_hotspots": cpu_hotspots,
         "native_hotspots": native_hotspots,
         "diagnostics": diagnostics,
+        "llm": llm_analysis,
+    }
+
+
+def _interval_overlap_ns(a_s: int, a_e: int, intervals: list[tuple[int, int]]) -> int:
+    """Total overlap in nanoseconds between [a_s, a_e] and sorted disjoint intervals."""
+    if a_e <= a_s or not intervals:
+        return 0
+    starts = [x[0] for x in intervals]
+    idx = max(0, bisect.bisect_right(starts, a_s) - 1)
+    total = 0
+    while idx < len(intervals):
+        s, e = intervals[idx]
+        if s >= a_e:
+            break
+        ov_s = max(a_s, s)
+        ov_e = min(a_e, e)
+        if ov_e > ov_s:
+            total += ov_e - ov_s
+        idx += 1
+    return total
+
+
+def _analyze_llm_inference(
+    bundle: TraceBundle,
+    overview: dict[str, Any],
+    merged_gpu: list[tuple[int, int]],
+    cb_by_gpu_start: list[dict[str, Any]],
+    categories: list[dict[str, Any]],
+    kernels: list[dict[str, Any]],
+    chip_spec: dict[str, Any],
+) -> dict[str, Any]:
+    """LLM-specific analysis: Prefill vs Decode, Per-Token ITL Waterfall, Layer Folding, MoE/SpecDecode & Roofline."""
+    t0 = bundle.t0_ns
+    peak_bw = chip_spec["peak_bw_gbs"]
+
+    # 1. Prefill vs Decode phase metrics (from bench_markers ranges if present)
+    def _phase_stats(phase_cat: str) -> dict[str, Any] | None:
+        raw = [
+            (int(r["start_ns"]), int(r["end_ns"]))
+            for r in bundle.ranges
+            if r.get("cat") == phase_cat and int(r.get("end_ns", 0)) > int(r.get("start_ns", 0)) > 0
+        ]
+        merged_p = _merge_intervals(raw)
+        if not merged_p:
+            return None
+        wall_p_ns = sum(e - s for s, e in merged_p)
+        active_p_ns = sum(_interval_overlap_ns(s, e, merged_gpu) for s, e in merged_p)
+        idle_p_ns = max(0, wall_p_ns - active_p_ns)
+        cb_cnt = 0
+        disp_cnt = 0
+        for cb in cb_by_gpu_start:
+            gs = int(cb.get("gpu_start_ns", 0))
+            if any(s <= gs <= e for s, e in merged_p):
+                cb_cnt += 1
+                disp_cnt += int(cb.get("disp_count", 0))
+        return {
+            "wall_ms": wall_p_ns / 1e6,
+            "gpu_active_ms": active_p_ns / 1e6,
+            "gpu_idle_ms": idle_p_ns / 1e6,
+            "gpu_util_pct": (100.0 * active_p_ns / wall_p_ns) if wall_p_ns > 0 else 0.0,
+            "cb_count": cb_cnt,
+            "dispatch_count": disp_cnt,
+        }
+
+    prefill_stats = _phase_stats("prefill")
+    decode_stats = _phase_stats("decode")
+
+    # 2. Per-Token / Per-Step Decode Waterfall
+    steps: list[dict[str, Any]] = []
+    step_source = "none"
+
+    # Preferred: exact token timestamps from msight bench ("t":"tok") grouped by req_idx
+    if len(bundle.tokens) >= 2:
+        by_req: dict[int, list[int]] = defaultdict(list)
+        for tk in bundle.tokens:
+            ts = int(tk.get("ts_ns", 0))
+            if ts > 0:
+                by_req[int(tk.get("req_idx", 0))].append(ts)
+        # Pick the longest request stream for clean sequential ITL waterfall
+        best_req = max(by_req.items(), key=lambda kv: len(kv[1]))[1]
+        best_req.sort()
+        if len(best_req) >= 2:
+            step_source = "token_stream"
+            for i in range(1, len(best_req)):
+                s_ns, e_ns = best_req[i - 1], best_req[i]
+                tot_ns = max(1, e_ns - s_ns)
+                act_ns = _interval_overlap_ns(s_ns, e_ns, merged_gpu)
+                idle_ns = max(0, tot_ns - act_ns)
+                cbs_in = [
+                    c for c in cb_by_gpu_start
+                    if s_ns <= int(c.get("gpu_start_ns", 0)) <= e_ns
+                ]
+                steps.append({
+                    "idx": i,
+                    "start_ms": (s_ns - t0) / 1e6,
+                    "end_ms": (e_ns - t0) / 1e6,
+                    "total_ms": tot_ns / 1e6,
+                    "gpu_ms": act_ns / 1e6,
+                    "idle_ms": idle_ns / 1e6,
+                    "cbs": len(cbs_in),
+                    "dispatches": sum(int(c.get("disp_count", 0)) for c in cbs_in),
+                })
+
+    # Fallback: auto-segment GPU bursts separated by inter-CB idle gaps (works even without bench!)
+    if not steps and len(cb_by_gpu_start) >= 2:
+        step_source = "gpu_burst_auto"
+        gaps = []
+        for i in range(len(cb_by_gpu_start) - 1):
+            g = int(cb_by_gpu_start[i + 1].get("gpu_start_ns", 0)) - int(cb_by_gpu_start[i].get("gpu_end_ns", 0))
+            if g > 0:
+                gaps.append(g)
+        gaps.sort()
+        med_gap = _percentile([float(x) for x in gaps], 50) if gaps else 100_000.0
+        split_thresh_ns = max(250_000, int(med_gap * 2.2))
+
+        groups: list[list[dict[str, Any]]] = [[cb_by_gpu_start[0]]]
+        for cb in cb_by_gpu_start[1:]:
+            prev_end = int(groups[-1][-1].get("gpu_end_ns", 0))
+            cur_start = int(cb.get("gpu_start_ns", 0))
+            if cur_start - prev_end >= split_thresh_ns:
+                groups.append([cb])
+            else:
+                groups[-1].append(cb)
+
+        # If everything was tightly pipelined into 1 burst, treat each CB as a step
+        if len(groups) == 1 and len(cb_by_gpu_start) >= 4:
+            groups = [[c] for c in cb_by_gpu_start]
+
+        for idx, grp in enumerate(groups[:400]):
+            s_ns = int(grp[0].get("gpu_start_ns", 0))
+            e_ns = int(grp[-1].get("gpu_end_ns", 0))
+            next_s = int(groups[idx + 1][0].get("gpu_start_ns", 0)) if idx + 1 < len(groups) else e_ns
+            span_end = max(e_ns, next_s)
+            tot_ns = max(1, span_end - s_ns)
+            act_ns = _interval_overlap_ns(s_ns, span_end, merged_gpu)
+            steps.append({
+                "idx": idx + 1,
+                "start_ms": (s_ns - t0) / 1e6,
+                "end_ms": (span_end - t0) / 1e6,
+                "total_ms": tot_ns / 1e6,
+                "gpu_ms": act_ns / 1e6,
+                "idle_ms": max(0, tot_ns - act_ns) / 1e6,
+                "cbs": len(grp),
+                "dispatches": sum(int(c.get("disp_count", 0)) for c in grp),
+            })
+
+    step_totals = sorted(st["total_ms"] for st in steps)
+    step_gpus = sorted(st["gpu_ms"] for st in steps)
+    p50_ms = _percentile(step_totals, 50)
+    p95_ms = _percentile(step_totals, 95)
+    p99_ms = _percentile(step_totals, 99)
+    avg_step_ms = (sum(step_totals) / len(step_totals)) if step_totals else 0.0
+    avg_gpu_ms = (sum(step_gpus) / len(step_gpus)) if step_gpus else 0.0
+    outlier_count = sum(1 for st in steps if p50_ms > 0 and st["total_ms"] >= p50_ms * 2.0)
+
+    # 3. Repeating Transformer Layer Folding (via Norm anchor stride detection)
+    norm_positions: list[int] = []
+    disp_idx = 0
+    for enc in bundle.encoders:
+        if enc.get("kind") != "compute":
+            continue
+        for d in enc.get("dispatches") or ():
+            kname = str(d.get("k") or "")
+            if classify_kernel(kname, "compute") == "Norm (RMS/Layer)":
+                norm_positions.append(disp_idx)
+            disp_idx += 1
+
+    layer_folding: dict[str, Any] = {
+        "detected": False,
+        "norm_count": len(norm_positions),
+        "dispatches_per_layer": 0.0,
+        "estimated_layers_per_step": 0.0,
+        "avg_layer_gpu_ms": 0.0,
+    }
+    if len(norm_positions) >= 4:
+        strides = [norm_positions[i + 1] - norm_positions[i] for i in range(len(norm_positions) - 1)]
+        # Typical transformer has 2 RMSNorms per layer (pre-attn + pre-MLP)
+        med_stride = _percentile([float(x) for x in sorted(strides)], 50)
+        disp_per_layer = max(1.0, med_stride * 2.0)
+        est_layers_total = max(1.0, len(norm_positions) / 2.0)
+        n_steps_est = max(1, len(steps))
+        layers_per_step = est_layers_total / n_steps_est
+        avg_layer_gpu_ms = overview["gpu_active_ms"] / est_layers_total
+        layer_folding = {
+            "detected": True,
+            "norm_count": len(norm_positions),
+            "dispatches_per_layer": round(disp_per_layer, 1),
+            "estimated_layers_per_step": round(layers_per_step, 1),
+            "avg_layer_gpu_ms": round(avg_layer_gpu_ms, 4),
+        }
+
+    # 4. MoE & Speculative Decoding Signals
+    cat_map = {c["category"]: c for c in categories}
+    moe_cat = cat_map.get("MoE / Experts", {"total_ms": 0.0, "pct_gpu": 0.0, "calls": 0})
+    tokens_observed = len(bundle.tokens)
+    gpu_steps_count = len(steps) if step_source == "gpu_burst_auto" else max(1, len(cb_by_gpu_start))
+    toks_per_gpu_burst = (
+        (tokens_observed / len(steps))
+        if (tokens_observed > 0 and step_source == "gpu_burst_auto" and len(steps) > 0)
+        else None
+    )
+
+    # 5. Apple Silicon Hardware Bandwidth Ceiling & Roofline Summary
+    # Exclude sub-15us L2-resident/stale-slot outliers so DRAM bandwidth stays physically realistic
+    bw_cap = peak_bw * 1.15
+    dram_kernels = [
+        k for k in kernels
+        if k.get("est_bw_gbs") is not None
+        and 0 < k["est_bw_gbs"] <= bw_cap
+        and k.get("avg_us", 0.0) >= 15.0
+    ]
+    measured_bws = [k["est_bw_gbs"] for k in dram_kernels]
+    weighted_bw_num = sum(k["est_bw_gbs"] * k["total_ms"] for k in dram_kernels)
+    weighted_bw_den = sum(k["total_ms"] for k in dram_kernels)
+    weighted_avg_bw = (weighted_bw_num / weighted_bw_den) if weighted_bw_den > 0 else None
+    peak_measured_bw = max(measured_bws) if measured_bws else None
+
+    # Theoretical dense decode ceiling based on resident Metal VRAM (peak_dev_alloc_mb)
+    resident_gb = overview.get("peak_dev_alloc_mb", 0.0) / 1024.0
+    theo_dense_ms_per_tok = (resident_gb / peak_bw * 1000.0) if (resident_gb > 0.1 and peak_bw > 0) else None
+    theo_dense_toks_per_sec = (1000.0 / theo_dense_ms_per_tok) if (theo_dense_ms_per_tok and theo_dense_ms_per_tok > 0) else None
+
+    bound_counts: Counter[str] = Counter(k.get("bound_type", "Memory / Overhead") for k in kernels)
+
+    return {
+        "chip": chip_spec,
+        "prefill": prefill_stats,
+        "decode": decode_stats,
+        "step_source": step_source,
+        "step_count": len(steps),
+        "steps": steps[:250],
+        "itl_p50_ms": p50_ms,
+        "itl_p95_ms": p95_ms,
+        "itl_p99_ms": p99_ms,
+        "itl_avg_ms": avg_step_ms,
+        "step_gpu_avg_ms": avg_gpu_ms,
+        "effective_toks_per_sec": (1000.0 / avg_step_ms) if avg_step_ms > 0 else 0.0,
+        "jitter_ratio_p99_p50": (p99_ms / p50_ms) if p50_ms > 0 else 1.0,
+        "outlier_steps": outlier_count,
+        "layer_folding": layer_folding,
+        "moe": {
+            "detected": moe_cat["calls"] > 0,
+            "gpu_ms": moe_cat["total_ms"],
+            "pct_gpu": moe_cat["pct_gpu"],
+            "calls": moe_cat["calls"],
+        },
+        "spec_decode": {
+            "tokens_observed": tokens_observed,
+            "tokens_per_gpu_burst": toks_per_gpu_burst,
+        },
+        "roofline": {
+            "peak_bw_gbs": peak_bw,
+            "peak_fp16_tflops": chip_spec["peak_fp16_tflops"],
+            "weighted_avg_bw_gbs": weighted_avg_bw,
+            "peak_measured_bw_gbs": peak_measured_bw,
+            "bw_efficiency_pct": (min(100.0, 100.0 * weighted_avg_bw / peak_bw) if weighted_avg_bw else None),
+            "resident_vram_gb": resident_gb,
+            "theo_dense_ms_per_tok": theo_dense_ms_per_tok,
+            "theo_dense_toks_per_sec": theo_dense_toks_per_sec,
+            "bound_breakdown": dict(bound_counts),
+        },
     }
 
 

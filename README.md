@@ -5,7 +5,7 @@
 ██║╚██╔╝██║╚════██║██║██║   ██║██╔══██║   ██║
 ██║ ╚═╝ ██║███████║██║╚██████╔╝██║  ██║   ██║
 ╚═╝     ╚═╝╚══════╝╚═╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝
-Metal GPU Systems & Compute Profiler  v0.1.0
+Metal GPU Systems & Compute Profiler  v0.2.0
 ```
 
 # msight — Nsight-Style Metal GPU Systems & Compute Profiler
@@ -22,6 +22,13 @@ Compiles the native Metal interposer + built-in transformer-block Metal benchmar
 
 ## Complete Feature Set
 
+- **LLM Inference Analytics (`LLM Inference` tab & `msight sweep`)**:
+  - **Per-Token Latency (ITL) Waterfall**: Segments prefill vs decode steps (from `msight bench` per-token timestamps or automatic GPU burst detection), computes P50 / P95 / P99 ITL and jitter spikes, and folds repeating transformer layers (`dispatches/layer`, `ms/layer`).
+  - **Apple Silicon Hardware Roofline & Bandwidth Ceiling**: Auto-detects M1–M5 peak unified memory bandwidth (GB/s), classifies kernels as `Bandwidth-Bound`, `Latency-Bound`, or `Compute / Under-Util`, and compares actual decode speed against theoretical memory-bandwidth limits.
+  - **MoE & Speculative Decoding Signals**: First-class `MoE / Experts` kernel category (`gather_qmm`, `segmented_mm`, `moe_`, `router`) and streamed tokens-per-step tracking.
+  - **Context × Concurrency Sweeps (`msight sweep`)**: Measures TTFT, prefill tok/s, per-request decode tok/s, and aggregate continuous-batching throughput across prompt lengths and concurrency levels.
+- **3D Unified Memory & Acceleration Structure View**: Interactive 3D perspective viewer plotting live Metal buffers, pre-existing resident weights, `MTLHeap` arenas, and `MTLAccelerationStructure`s across real Apple Silicon GPU virtual addresses (`buffer.gpuAddress`), allocation size, and residency lifetime.
+- **Compact Interned Traces**: Interns unique kernel names once per process (`"t":"sym"`) for 5×–10× smaller trace files and faster loading on long 30B+ LLM runs.
 - **Metal 3 & Metal 4 (`MTL4*`) Interposition**: Zero-code-change interposition via `DYLD_INSERT_LIBRARIES` supporting both Metal 3 (`MTLCommandBuffer`, `MTLComputeCommandEncoder`, `MTLBlitCommandEncoder`) and Metal 4 (`MTL4CommandQueue`, `MTL4CommandBuffer`, `MTL4ComputeCommandEncoder`, `MTL4MachineLearningCommandEncoder`) with multi-process `fork` support.
 - **Hardware GPU Timestamps (`MTLCounterSampleBuffer` / `GPUTimestamp`)**:
   - **Timeline Mode (default, Nsight Systems style)**: Near-zero perturbation pass-level hardware timestamps + full command buffer & dispatch metadata.

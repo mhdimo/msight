@@ -117,7 +117,10 @@ static atomic_uint_fast64_t g_next_queue_id = 1;
 static atomic_uint_fast64_t g_next_cb_id = 1;
 static atomic_uint_fast64_t g_next_enc_id = 1;
 static atomic_uint_fast64_t g_next_buf_id = 1;
+static atomic_uint_fast64_t g_next_sym_id = 1;
 static atomic_uint_fast64_t g_events_written = 0;
+
+static NSMutableDictionary<NSString *, NSNumber *> *g_sym_table = nil;
 static atomic_int_fast64_t g_live_buf_bytes = 0;
 static atomic_int_fast64_t g_live_buf_count = 0;
 static atomic_uint_fast64_t g_last_cb_gpu_end_ns = 0;
@@ -674,6 +677,26 @@ static void hook_mtl4_compute_enc_class(Class cls);
  * Trace Serialization (Completed Metal 3 & Metal 4 Command Buffers)
  * ============================================================================ */
 
+/* Intern kernel name under g_write_lock; emits {"t":"sym",...} once per unique kernel per PID */
+static uint64_t intern_kernel_symbol_locked(NSString *name) {
+    NSString *key = (name && name.length > 0) ? name : @"unknown";
+    if (!g_sym_table) {
+        g_sym_table = [NSMutableDictionary dictionary];
+    }
+    NSNumber *existing = g_sym_table[key];
+    if (existing) {
+        return existing.unsignedLongLongValue;
+    }
+    uint64_t sid = atomic_fetch_add_explicit(&g_next_sym_id, 1, memory_order_relaxed);
+    g_sym_table[key] = @(sid);
+    if (g_trace_fp) {
+        fprintf(g_trace_fp, "{\"t\":\"sym\",\"pid\":%d,\"id\":%llu,\"k\":", (int)getpid(), sid);
+        json_write_escaped(g_trace_fp, key.UTF8String);
+        fputs("}\n", g_trace_fp);
+    }
+    return sid;
+}
+
 static void emit_completed_cb_values(MSightCBRec *rec,
                                      NSString *cbLabel,
                                      uint64_t gpuStart,
@@ -757,42 +780,65 @@ static void emit_completed_cb_values(MSightCBRec *rec,
             e.sampleBuffer = nil;
         }
 
-        fprintf(g_trace_fp,
-                "{\"t\":\"enc\",\"pid\":%d,\"cb_id\":%llu,\"enc_id\":%llu,\"kind\":",
-                (int)getpid(), rec.cbId, e.encId);
-        json_write_escaped(g_trace_fp, e.kind ? e.kind.UTF8String : "compute");
-        fputs(",\"label\":", g_trace_fp);
-        json_write_escaped(g_trace_fp, e.label ? e.label.UTF8String : NULL);
-        fprintf(g_trace_fp,
-                ",\"dispatch_type\":%lu,\"split\":%s,\"cpu_start_ns\":%llu,\"cpu_end_ns\":%llu,"
-                "\"gpu_start_ns\":%llu,\"gpu_end_ns\":%llu",
-                (unsigned long)e.dispatchType,
-                e.splitMode ? "true" : "false",
-                e.cpuStartNs, e.cpuEndNs, eGpuStart, eGpuEnd);
-
         if (e.dispatches.count > 0) {
-            fputs(",\"dispatches\":[", g_trace_fp);
-            for (NSUInteger i = 0; i < e.dispatches.count; i++) {
+            /* Pre-intern all kernel symbols in this encoder so sym records precede enc */
+            NSUInteger nd = e.dispatches.count;
+            uint64_t stackSyms[256];
+            uint64_t *symIds = (nd <= 256) ? stackSyms : (uint64_t *)malloc(nd * sizeof(uint64_t));
+            for (NSUInteger i = 0; i < nd; i++) {
+                symIds[i] = intern_kernel_symbol_locked(e.dispatches[i].kernelName);
+            }
+
+            fprintf(g_trace_fp,
+                    "{\"t\":\"enc\",\"pid\":%d,\"cb_id\":%llu,\"enc_id\":%llu,\"kind\":",
+                    (int)getpid(), rec.cbId, e.encId);
+            json_write_escaped(g_trace_fp, e.kind ? e.kind.UTF8String : "compute");
+            if (e.label) {
+                fputs(",\"label\":", g_trace_fp);
+                json_write_escaped(g_trace_fp, e.label.UTF8String);
+            }
+            fprintf(g_trace_fp,
+                    ",\"dispatch_type\":%lu,\"split\":%s,\"cpu_start_ns\":%llu,\"cpu_end_ns\":%llu,"
+                    "\"gpu_start_ns\":%llu,\"gpu_end_ns\":%llu,\"dispatches\":[",
+                    (unsigned long)e.dispatchType,
+                    e.splitMode ? "true" : "false",
+                    e.cpuStartNs, e.cpuEndNs, eGpuStart, eGpuEnd);
+            for (NSUInteger i = 0; i < nd; i++) {
                 MSightDispatchRec *d = e.dispatches[i];
                 if (i > 0) fputc(',', g_trace_fp);
-                fputs("{\"k\":", g_trace_fp);
-                json_write_escaped(g_trace_fp, d.kernelName ? d.kernelName.UTF8String : "unknown");
                 fprintf(g_trace_fp,
-                        ",\"grid\":[%lu,%lu,%lu],\"tg\":[%lu,%lu,%lu],\"threads\":%lu,"
-                        "\"simd\":%lu,\"max_tg\":%lu,\"tg_mem\":%lu,\"bufs\":%lu,\"bytes\":%llu,"
-                        "\"by_threads\":%s,\"indirect\":%s}",
+                        "{\"k\":%llu,\"grid\":[%lu,%lu,%lu],\"tg\":[%lu,%lu,%lu],\"threads\":%lu,"
+                        "\"simd\":%lu,\"max_tg\":%lu,\"bufs\":%lu,\"bytes\":%llu",
+                        symIds[i],
                         (unsigned long)d.gx, (unsigned long)d.gy, (unsigned long)d.gz,
                         (unsigned long)d.tx, (unsigned long)d.ty, (unsigned long)d.tz,
                         (unsigned long)d.totalThreads,
                         (unsigned long)d.simdWidth,
                         (unsigned long)d.maxThreadsPerTG,
-                        (unsigned long)d.tgMemBytes,
                         (unsigned long)d.boundBufCount,
-                        d.boundBytes,
-                        d.byThreads ? "true" : "false",
-                        d.indirect ? "true" : "false");
+                        d.boundBytes);
+                if (d.tgMemBytes > 0) fprintf(g_trace_fp, ",\"tg_mem\":%lu", (unsigned long)d.tgMemBytes);
+                if (d.byThreads) fputs(",\"by_threads\":true", g_trace_fp);
+                if (d.indirect) fputs(",\"indirect\":true", g_trace_fp);
+                fputc('}', g_trace_fp);
             }
             fputc(']', g_trace_fp);
+            if (symIds != stackSyms) free(symIds);
+        } else {
+            fprintf(g_trace_fp,
+                    "{\"t\":\"enc\",\"pid\":%d,\"cb_id\":%llu,\"enc_id\":%llu,\"kind\":",
+                    (int)getpid(), rec.cbId, e.encId);
+            json_write_escaped(g_trace_fp, e.kind ? e.kind.UTF8String : "compute");
+            if (e.label) {
+                fputs(",\"label\":", g_trace_fp);
+                json_write_escaped(g_trace_fp, e.label.UTF8String);
+            }
+            fprintf(g_trace_fp,
+                    ",\"dispatch_type\":%lu,\"split\":%s,\"cpu_start_ns\":%llu,\"cpu_end_ns\":%llu,"
+                    "\"gpu_start_ns\":%llu,\"gpu_end_ns\":%llu",
+                    (unsigned long)e.dispatchType,
+                    e.splitMode ? "true" : "false",
+                    e.cpuStartNs, e.cpuEndNs, eGpuStart, eGpuEnd);
         }
 
         if (e.blits.count > 0) {
@@ -2355,6 +2401,9 @@ static void after_fork_child(void) {
     g_trace_fp = NULL;
     g_active_sample_buf = nil;
     g_active_sample_cursor = 0;
+    g_sym_table = nil;
+    atomic_store(&g_next_sym_id, 1);
+    atomic_store(&g_resident_dumped, false);
 }
 
 static void write_metadata_header(id<MTLDevice> dev) {

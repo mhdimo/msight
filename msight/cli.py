@@ -293,7 +293,31 @@ def _print_summary(trace_path: str, top_k: int = 20, as_json: bool = False) -> i
         for h in res["native_hotspots"][:8]:
             print(f"  {h['pct']:6.1f}% ({h['count']:4d}x)  {h['frame']}")
 
-    print("\n[5] Automated Bottleneck Diagnostics")
+    llm = res.get("llm") or {}
+    if llm:
+        rf = llm.get("roofline") or {}
+        lf = llm.get("layer_folding") or {}
+        print(f"\n[5] LLM Inference Analysis ({llm.get('chip', {}).get('chip', ov['device'])} · Peak BW {rf.get('peak_bw_gbs', 0):.1f} GB/s)")
+        if llm.get("prefill"):
+            pf = llm["prefill"]
+            print(f"  Prefill Phase          : {pf['wall_ms']:8.2f} ms wall | {pf['gpu_active_ms']:8.2f} ms GPU ({pf['gpu_util_pct']:5.1f}% util, {pf['dispatch_count']} dispatches)")
+        if llm.get("decode"):
+            dc = llm["decode"]
+            print(f"  Decode Phase           : {dc['wall_ms']:8.2f} ms wall | {dc['gpu_active_ms']:8.2f} ms GPU ({dc['gpu_util_pct']:5.1f}% util, {dc['dispatch_count']} dispatches)")
+        if llm.get("step_count", 0) > 0:
+            print(f"  Decode Step Latency    : avg {llm['itl_avg_ms']:.2f} ms | p50 {llm['itl_p50_ms']:.2f} ms | p95 {llm['itl_p95_ms']:.2f} ms | p99 {llm['itl_p99_ms']:.2f} ms "
+                  f"({llm['effective_toks_per_sec']:.1f} steps/s, jitter {llm['jitter_ratio_p99_p50']:.2f}x, {llm['outlier_steps']} outliers)")
+        if lf.get("detected"):
+            print(f"  Transformer Layer Fold : ~{lf['estimated_layers_per_step']:.0f} layers/step | ~{lf['dispatches_per_layer']:.1f} dispatches/layer | avg {lf['avg_layer_gpu_ms']:.3f} ms/layer")
+        if llm.get("moe", {}).get("detected"):
+            moe = llm["moe"]
+            print(f"  MoE / Expert Kernels   : {moe['gpu_ms']:.3f} ms ({moe['pct_gpu']:.1f}% GPU, {moe['calls']} dispatches)")
+        if rf.get("weighted_avg_bw_gbs") is not None:
+            print(f"  Measured Kernel BW     : weighted avg {rf['weighted_avg_bw_gbs']:.1f} GB/s ({rf['bw_efficiency_pct']:.1f}% of {rf['peak_bw_gbs']:.0f} GB/s ceiling, peak {rf['peak_measured_bw_gbs']:.1f} GB/s)")
+        if rf.get("theo_dense_toks_per_sec") is not None and rf.get("resident_vram_gb", 0) >= 0.5:
+            print(f"  Dense BW Ceiling (ref) : {rf['resident_vram_gb']:.2f} GB VRAM / {rf['peak_bw_gbs']:.0f} GB/s = {rf['theo_dense_ms_per_tok']:.1f} ms/tok ({rf['theo_dense_toks_per_sec']:.1f} tok/s max dense)")
+
+    print("\n[6] Automated Bottleneck Diagnostics")
     for d in res["diagnostics"]:
         tag = {"critical": "CRIT", "warning": "WARN", "info": "INFO"}.get(d["severity"], "INFO")
         print(f"  [{tag}] {d['title']}  —  {d['metric']}")
@@ -449,6 +473,7 @@ def _send_streaming_completion(
 
     t_start = clock_uptime_ns()
     t_first: int | None = None
+    tok_timestamps: list[int] = []
     tokens = 0
     with _NO_PROXY_OPENER.open(req, timeout=300) as resp:
         for raw_line in resp:
@@ -467,8 +492,10 @@ def _send_streaming_completion(
                 delta = choices[0].get("delta") or {}
                 content = delta.get("content") or delta.get("reasoning_content")
                 if content:
+                    now_t = clock_uptime_ns()
                     if t_first is None:
-                        t_first = clock_uptime_ns()
+                        t_first = now_t
+                    tok_timestamps.append(now_t)
                     tokens += 1
     t_end = clock_uptime_ns()
     return {
@@ -477,6 +504,7 @@ def _send_streaming_completion(
         "first_ns": t_first or t_end,
         "end_ns": t_end,
         "tokens": tokens,
+        "tok_timestamps": tok_timestamps,
     }
 
 
@@ -568,6 +596,13 @@ def cmd_bench(args: argparse.Namespace) -> int:
                     "start_ns": r["first_ns"],
                     "end_ns": r["end_ns"],
                 }) + "\n")
+                for ti, ts_tok in enumerate(r.get("tok_timestamps") or ()):
+                    mf.write(json.dumps({
+                        "t": "tok",
+                        "req_idx": r["req_idx"],
+                        "tok_idx": ti,
+                        "ts_ns": ts_tok,
+                    }) + "\n")
 
     total_sec = (bench_end - bench_start) / 1e9
     total_toks = sum(r["tokens"] for r in results)
@@ -584,6 +619,83 @@ def cmd_bench(args: argparse.Namespace) -> int:
     print(f"  Avg TPOT / ITL   : {avg_tpot:.2f} ms/tok")
     if args.trace:
         print(f"  Trace Markers    : saved to {args.trace}/bench_markers.jsonl")
+    return 0
+
+
+def cmd_sweep(args: argparse.Namespace) -> int:
+    """Run a (context_length x concurrency) scaling sweep against any OpenAI-compatible server."""
+    model = args.model or _discover_model(args.url)
+    contexts = [int(x.strip()) for x in args.contexts.split(",") if x.strip()]
+    concs = [int(x.strip()) for x in args.concurrency.split(",") if x.strip()]
+
+    print(f"[msight sweep] Target: {args.url} | Model: {model}")
+    print(f"[msight sweep] Contexts: {contexts} | Concurrency: {concs} | Max tokens: {args.max_tokens}")
+
+    if not args.no_warmup:
+        print("[msight sweep] Running warmup request...")
+        _send_streaming_completion(args.url, model, "Hello.", 8, -1)
+
+    rows: list[dict[str, Any]] = []
+    unit = "Analyze Metal compute shaders, unified memory bandwidth, continuous batching, and paged KV caches on Apple Silicon GPUs. "
+
+    for ctx_len in contexts:
+        prompt = (unit * max(1, ctx_len // 16)).strip()
+        for conc in concs:
+            n_reqs = max(conc, args.requests)
+            t0 = clock_uptime_ns()
+            results: list[dict[str, Any]] = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as pool:
+                futs = [
+                    pool.submit(_send_streaming_completion, args.url, model, prompt, args.max_tokens, i)
+                    for i in range(n_reqs)
+                ]
+                for fut in concurrent.futures.as_completed(futs):
+                    results.append(fut.result())
+            t1 = clock_uptime_ns()
+
+            wall_s = max(1e-6, (t1 - t0) / 1e9)
+            total_toks = sum(r["tokens"] for r in results)
+            ttfts = [(r["first_ns"] - r["start_ns"]) / 1e6 for r in results]
+            dec_ms = [(r["end_ns"] - r["first_ns"]) / 1e6 for r in results]
+            avg_ttft = sum(ttfts) / max(1, len(ttfts))
+            prefill_tps = (ctx_len / (avg_ttft / 1000.0)) if avg_ttft > 0 else 0.0
+            agg_tps = total_toks / wall_s
+            per_req_tps = (
+                sum((r["tokens"] / max(1e-6, (r["end_ns"] - r["first_ns"]) / 1e9)) for r in results)
+                / max(1, len(results))
+            )
+            row = {
+                "context_tokens": ctx_len,
+                "concurrency": conc,
+                "requests": n_reqs,
+                "avg_ttft_ms": round(avg_ttft, 2),
+                "prefill_tok_s": round(prefill_tps, 1),
+                "decode_per_req_tok_s": round(per_req_tps, 2),
+                "aggregate_tok_s": round(agg_tps, 2),
+                "avg_decode_ms": round(sum(dec_ms) / max(1, len(dec_ms)), 1),
+            }
+            rows.append(row)
+            print(
+                f"  ctx={ctx_len:5d}  c={conc:2d}  |  TTFT={avg_ttft:7.1f} ms  "
+                f"Prefill={prefill_tps:6.0f} tok/s  Decode/req={per_req_tps:5.1f} tok/s  Agg={agg_tps:6.1f} tok/s"
+            )
+
+    print("\n" + "=" * 88)
+    print(f" msight Scaling Sweep Summary — {model}")
+    print("=" * 88)
+    print(f"  {'Ctx':>6} {'Conc':>5} {'TTFT (ms)':>11} {'Prefill tok/s':>14} {'Decode/req':>12} {'Agg tok/s':>11}")
+    print("  " + "-" * 65)
+    for r in rows:
+        print(
+            f"  {r['context_tokens']:6d} {r['concurrency']:5d} {r['avg_ttft_ms']:11.1f} "
+            f"{r['prefill_tok_s']:14.1f} {r['decode_per_req_tok_s']:12.2f} {r['aggregate_tok_s']:11.2f}"
+        )
+
+    if args.output:
+        os.makedirs(os.path.dirname(os.path.abspath(args.output)) or ".", exist_ok=True)
+        with open(args.output, "w", encoding="utf-8") as f:
+            json.dump({"url": args.url, "model": model, "rows": rows}, f, indent=2)
+        print(f"\n[msight sweep] Saved scaling results -> {args.output}")
     return 0
 
 
@@ -641,7 +753,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("bench", help="Benchmark an OpenAI-compatible server while auto-capturing a clean GPU trace window")
     sp.add_argument("--url", default="http://127.0.0.1:8000", help="Server base URL")
     sp.add_argument("--model", default=None, help="Model ID (auto-detected via /v1/models if omitted)")
-    sp.add_argument("--trace", default=None, help="Trace directory to auto-start/stop capture and annotate with TTFT/decode ranges")
+    sp.add_argument("--trace", default=None, help="Trace directory to auto-start/stop capture and annotate with TTFT/decode ranges & token timestamps")
     sp.add_argument("-c", "--concurrency", type=int, default=1, help="Concurrent requests")
     sp.add_argument("-n", "--requests", type=int, default=1, help="Total requests to send")
     sp.add_argument("--max-tokens", type=int, default=128, help="Max output tokens per request")
@@ -649,6 +761,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--prompt-tokens", type=int, default=0, help="Approximate prompt length in tokens (overrides --prompt)")
     sp.add_argument("--no-warmup", action="store_true", help="Skip warmup request")
     sp.set_defaults(func=cmd_bench)
+
+    sp = sub.add_parser("sweep", help="Sweep context length x concurrency to profile prefill/decode scaling & continuous batching")
+    sp.add_argument("--url", default="http://127.0.0.1:8000", help="Server base URL")
+    sp.add_argument("--model", default=None, help="Model ID (auto-detected via /v1/models if omitted)")
+    sp.add_argument("--contexts", default="256,1024,4096", help="Comma-separated prompt token lengths")
+    sp.add_argument("--concurrency", default="1,4", help="Comma-separated concurrency levels")
+    sp.add_argument("-n", "--requests", type=int, default=1, help="Min requests per cell")
+    sp.add_argument("--max-tokens", type=int, default=64, help="Max output tokens per request")
+    sp.add_argument("--no-warmup", action="store_true", help="Skip warmup request")
+    sp.add_argument("-o", "--output", default=None, help="Optional JSON output file for sweep matrix")
+    sp.set_defaults(func=cmd_sweep)
 
     sp = sub.add_parser("export", help="Export trace to Perfetto / Chrome Trace JSON")
     sp.add_argument("trace", help="Input trace directory or .jsonl file")

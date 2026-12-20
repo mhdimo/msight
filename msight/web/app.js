@@ -4,6 +4,7 @@
 const NSIGHT_CAT_COLORS = {
   "GEMM / Linear": "#64d2ff",
   "Quantized MatMul": "#30d158",
+  "MoE / Experts": "#ff6b35",
   "Attention / KV": "#bf5af2",
   "Norm (RMS/Layer)": "#ffd60a",
   "RoPE / PosEmb": "#ff375f",
@@ -24,7 +25,7 @@ function catColor(cat, fallback) {
 let STATE = {
   data: null,
   activeView: "a",
-  activeDock: "kernels",
+  activeDock: "llm",
   viewStartMs: 0,
   viewEndMs: 1,
   highlightKernel: "",
@@ -118,13 +119,15 @@ function switchDock(dockId) {
   for (const b of document.querySelectorAll(".dock-tab")) {
     b.classList.toggle("active", b.dataset.dock === dockId);
   }
-  for (const id of ["kernels", "memory3d", "diagnostics", "stacks", "categories"]) {
+  for (const id of ["llm", "kernels", "memory3d", "diagnostics", "stacks", "categories"]) {
     document.getElementById(`dock-${id}`).classList.toggle("hidden", id !== dockId);
   }
   document.getElementById("kernel-tools").classList.toggle("hidden", dockId !== "kernels");
   if (dockId === "memory3d") {
     renderMem3DLegend(activePayload());
     drawMem3D();
+  } else if (dockId === "llm") {
+    renderLLMView(activePayload());
   }
 }
 
@@ -158,6 +161,7 @@ function renderAll() {
       resetZoom();
     }
     renderKPIs(p);
+    renderLLMView(p);
     renderDiagnostics(p);
     renderCategories(p);
     renderBubbleStacks(p);
@@ -948,10 +952,12 @@ function bindControls() {
     if (STATE.activeView !== "diff") {
       drawTimeline();
       if (STATE.activeDock === "memory3d") drawMem3D();
+      if (STATE.activeDock === "llm") drawITLChart(activePayload());
     }
   });
 
   bindMem3DControls();
+  bindITLControls();
 }
 
 /* ============================================================================
@@ -1444,6 +1450,227 @@ function bindMem3DControls() {
       drawMem3D();
     }
   });
+}
+
+/* ============================================================================
+ * LLM Inference Tab: ITL Waterfall, Roofline Bandwidth Ceiling & Layer Folding
+ * ============================================================================ */
+
+let ITL_BARS = [];
+
+function renderLLMView(p) {
+  if (!p || !p.analysis || !p.analysis.llm) return;
+  const llm = p.analysis.llm;
+  const rf = llm.roofline || {};
+  const lf = llm.layer_folding || {};
+  const moe = llm.moe || {};
+
+  const bwEff = rf.bw_efficiency_pct;
+  const bwVal = rf.weighted_avg_bw_gbs !== null && rf.weighted_avg_bw_gbs !== undefined
+    ? `${rf.weighted_avg_bw_gbs.toFixed(1)} GB/s`
+    : "Enable --per-dispatch";
+  const bwSub = bwEff !== null && bwEff !== undefined
+    ? `${bwEff.toFixed(1)}% of ${rf.peak_bw_gbs.toFixed(0)} GB/s ${llm.chip.chip} peak (max ${rf.peak_measured_bw_gbs.toFixed(1)} GB/s)`
+    : `${llm.chip.chip} theoretical peak: ${rf.peak_bw_gbs.toFixed(0)} GB/s · ${rf.peak_fp16_tflops} TFLOPS`;
+
+  const stepVal = llm.step_count > 0 ? `${llm.itl_p50_ms.toFixed(2)} ms` : "—";
+  const stepSub = llm.step_count > 0
+    ? `Avg ${llm.itl_avg_ms.toFixed(2)} ms · P95 ${llm.itl_p95_ms.toFixed(2)} ms · ${llm.effective_toks_per_sec.toFixed(1)} steps/s (${llm.outlier_steps} spikes)`
+    : "No decode steps segmented";
+
+  const layerVal = lf.detected ? `${lf.avg_layer_gpu_ms.toFixed(3)} ms/layer` : "—";
+  const layerSub = lf.detected
+    ? `~${lf.estimated_layers_per_step} layers/step · ~${lf.dispatches_per_layer} dispatches/layer (${lf.norm_count} norms)`
+    : "No repeating norm anchor stride detected";
+
+  const ceilingVal = rf.theo_dense_toks_per_sec && rf.resident_vram_gb >= 0.5
+    ? `${rf.theo_dense_toks_per_sec.toFixed(1)} tok/s`
+    : `${rf.peak_bw_gbs.toFixed(0)} GB/s`;
+  const ceilingSub = rf.theo_dense_ms_per_tok && rf.resident_vram_gb >= 0.5
+    ? `Dense ref: ${rf.resident_vram_gb.toFixed(2)} GB VRAM ÷ ${rf.peak_bw_gbs.toFixed(0)} GB/s = ${rf.theo_dense_ms_per_tok.toFixed(1)} ms/tok`
+    : `Unified memory ceiling (${llm.chip.chip})`;
+
+  const cards = [
+    { title: "Median Step Latency (P50 ITL)", val: stepVal, sub: stepSub, gauge: null },
+    { title: "Measured Kernel Bandwidth", val: bwVal, sub: bwSub, gauge: bwEff },
+    { title: "Hardware Bandwidth Ceiling", val: ceilingVal, sub: ceilingSub, gauge: null },
+    { title: "Transformer Layer Folding", val: layerVal, sub: layerSub, gauge: null },
+  ];
+
+  document.getElementById("llm-cards").innerHTML = cards
+    .map(
+      (c) => `
+    <div class="llm-card">
+      <div class="llm-card-title">${esc(c.title)}</div>
+      <div class="llm-card-val">${esc(c.val)}</div>
+      <div class="llm-card-sub">${esc(c.sub)}</div>
+      ${
+        c.gauge !== null && c.gauge !== undefined
+          ? `<div class="bw-gauge"><div class="bw-gauge-fill" style="width:${Math.min(100, c.gauge)}%;background:${
+              c.gauge >= 55 ? "#30d158" : c.gauge >= 30 ? "#ff9f0a" : "#ff453a"
+            }"></div></div>`
+          : ""
+      }
+    </div>`
+    )
+    .join("");
+
+  // Detail boxes: Prefill vs Decode, MoE & Spec-Decode, Kernel Roofline Breakdown
+  const boxes = [];
+  if (llm.prefill || llm.decode) {
+    const pf = llm.prefill;
+    const dc = llm.decode;
+    boxes.push(`
+      <div class="llm-box">
+        <h3>Prefill vs Decode Phases</h3>
+        ${pf ? `<div class="kv-row"><span>Prefill Wall / GPU</span><span class="kv-val">${pf.wall_ms.toFixed(1)} ms / ${pf.gpu_active_ms.toFixed(1)} ms (${pf.gpu_util_pct.toFixed(0)}%)</span></div>` : ""}
+        ${pf ? `<div class="kv-row"><span>Prefill Dispatches</span><span class="kv-val">${fmtInt(pf.dispatch_count)} (${pf.cb_count} CBs)</span></div>` : ""}
+        ${dc ? `<div class="kv-row"><span>Decode Wall / GPU</span><span class="kv-val">${dc.wall_ms.toFixed(1)} ms / ${dc.gpu_active_ms.toFixed(1)} ms (${dc.gpu_util_pct.toFixed(0)}%)</span></div>` : ""}
+        ${dc ? `<div class="kv-row"><span>Decode Dispatches</span><span class="kv-val">${fmtInt(dc.dispatch_count)} (${dc.cb_count} CBs)</span></div>` : ""}
+      </div>`);
+  }
+
+  const bb = rf.bound_breakdown || {};
+  boxes.push(`
+    <div class="llm-box">
+      <h3>Kernel Bottleneck Classification</h3>
+      ${Object.entries(bb)
+        .sort((a, b) => b[1] - a[1])
+        .map(([k, v]) => `<div class="kv-row"><span>${esc(k)}</span><span class="kv-val">${v} unique kernels</span></div>`)
+        .join("")}
+    </div>`);
+
+  boxes.push(`
+    <div class="llm-box">
+      <h3>MoE &amp; Speculative Decoding</h3>
+      <div class="kv-row"><span>MoE / Expert Kernels</span><span class="kv-val">${moe.detected ? `${moe.gpu_ms.toFixed(2)} ms (${moe.pct_gpu.toFixed(1)}% GPU, ${moe.calls} calls)` : "None detected"}</span></div>
+      <div class="kv-row"><span>Jitter Ratio (P99 / P50)</span><span class="kv-val">${llm.jitter_ratio_p99_p50.toFixed(2)}x (${llm.outlier_steps} spikes &gt; 2×P50)</span></div>
+      <div class="kv-row"><span>Step Segmentation</span><span class="kv-val">${esc(llm.step_source)} (${llm.step_count} steps)</span></div>
+      <div class="kv-row"><span>Streamed Tokens Observed</span><span class="kv-val">${llm.spec_decode.tokens_observed || "n/a (use msight bench)"}</span></div>
+    </div>`);
+
+  document.getElementById("llm-detail-grid").innerHTML = boxes.join("");
+  drawITLChart(p);
+}
+
+function drawITLChart(p) {
+  const canvas = document.getElementById("itl-canvas");
+  if (!canvas || !p || !p.analysis || !p.analysis.llm) return;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  const W = rect.width;
+  const H = 220;
+  canvas.width = Math.floor(W * dpr);
+  canvas.height = Math.floor(H * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+
+  ctx.fillStyle = "#161618";
+  ctx.fillRect(0, 0, W, H);
+
+  const llm = p.analysis.llm;
+  const steps = llm.steps || [];
+  document.getElementById("itl-meta").textContent =
+    steps.length
+      ? `${steps.length} steps · Green = GPU Active · Red = Host/Idle Bubble · Dashed = P50 / P95`
+      : "No decode steps detected";
+
+  ITL_BARS = [];
+  if (!steps.length) {
+    ctx.font = "500 12px -apple-system, sans-serif";
+    ctx.fillStyle = "#8e8e93";
+    ctx.fillText("Run with msight bench or multiple GPU steps to populate the per-token ITL waterfall.", 18, H / 2);
+    return;
+  }
+
+  const padL = 52, padR = 14, padT = 18, padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const maxMs = Math.max(0.1, ...steps.map((s) => s.total_ms)) * 1.12;
+  const yOf = (ms) => padT + plotH - (ms / maxMs) * plotH;
+
+  // Horizontal grid lines
+  ctx.font = "500 10px SF Mono, ui-monospace, monospace";
+  for (let i = 0; i <= 4; i++) {
+    const val = (maxMs * i) / 4;
+    const y = Math.round(yOf(val)) + 0.5;
+    ctx.strokeStyle = "rgba(255,255,255,0.06)";
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(W - padR, y);
+    ctx.stroke();
+    ctx.fillStyle = "#8e8e93";
+    ctx.fillText(fmtMs(val), 6, y + 3);
+  }
+
+  const slot = plotW / steps.length;
+  const barW = Math.max(2, Math.min(28, slot * 0.78));
+
+  for (let i = 0; i < steps.length; i++) {
+    const st = steps[i];
+    const x = padL + i * slot + (slot - barW) * 0.5;
+    const yTot = yOf(st.total_ms);
+    const yGpu = yOf(st.gpu_ms);
+    const gpuH = Math.max(1, padT + plotH - yGpu);
+    const idleH = Math.max(0, yGpu - yTot);
+
+    // GPU Active bottom segment (Apple Mint)
+    ctx.fillStyle = "#30d158";
+    ctx.fillRect(x, yGpu, barW, gpuH);
+
+    // Idle Bubble top segment (Apple Coral)
+    if (idleH > 0.5) {
+      ctx.fillStyle = "#ff453a";
+      ctx.fillRect(x, yTot, barW, idleH);
+    }
+
+    ITL_BARS.push({ x, y: yTot, w: Math.max(4, barW), h: padT + plotH - yTot, st });
+  }
+
+  // P50 and P95 dashed reference lines
+  const drawRef = (ms, col, lbl) => {
+    if (!ms || ms <= 0) return;
+    const y = Math.round(yOf(ms)) + 0.5;
+    ctx.strokeStyle = col;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(W - padR, y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = col;
+    ctx.fillText(`${lbl} ${fmtMs(ms)}`, W - padR - 95, Math.max(padT + 10, y - 4));
+  };
+  drawRef(llm.itl_p50_ms, "#64d2ff", "P50");
+  drawRef(llm.itl_p95_ms, "#ff9f0a", "P95");
+
+  ctx.fillStyle = "#8e8e93";
+  ctx.fillText(`Step 1`, padL, H - 7);
+  ctx.fillText(`Step ${steps.length}`, W - padR - 48, H - 7);
+}
+
+function bindITLControls() {
+  const canvas = document.getElementById("itl-canvas");
+  const tip = document.getElementById("itl-tooltip");
+  if (!canvas) return;
+  canvas.addEventListener("mousemove", (ev) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = ev.clientX - rect.left;
+    const hit = ITL_BARS.find((b) => mx >= b.x && mx <= b.x + b.w);
+    if (hit) {
+      const s = hit.st;
+      const pct = s.total_ms > 0 ? (100 * s.gpu_ms) / s.total_ms : 0;
+      tip.textContent = `Step #${s.idx}  (@ ${fmtMs(s.start_ms)})\nTotal ITL: ${fmtMs(s.total_ms)}  (${pct.toFixed(0)}% GPU active)\nGPU Active: ${fmtMs(s.gpu_ms)}  Idle Bubble: ${fmtMs(s.idle_ms)}\nCBs: ${s.cbs}  Dispatches: ${s.dispatches}`;
+      tip.classList.remove("hidden");
+      tip.style.left = `${Math.max(8, Math.min(rect.width - 280, mx + 12))}px`;
+      tip.style.top = `14px`;
+    } else {
+      tip.classList.add("hidden");
+    }
+  });
+  canvas.addEventListener("mouseleave", () => tip.classList.add("hidden"));
 }
 
 init();

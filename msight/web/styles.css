@@ -468,3 +468,71 @@ body {
   cursor: grab;
 }
 #mem3d-canvas:active { cursor: grabbing; }
+
+/* LLM Inference Tab (ITL Waterfall, Roofline, Layer Folding) */
+.llm-wrap { padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+.llm-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+.llm-card {
+  background: #1d1d1f;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.llm-card-title { font-size: 11px; font-weight: 500; color: var(--muted); }
+.llm-card-val {
+  font-family: var(--mono);
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--text-strong);
+  margin-top: 3px;
+}
+.llm-card-sub { font-family: var(--mono); font-size: 10.5px; color: var(--muted); margin-top: 3px; }
+.bw-gauge {
+  height: 6px;
+  border-radius: 99px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.08);
+  margin-top: 7px;
+}
+.bw-gauge-fill { height: 100%; border-radius: 99px; background: var(--mint); }
+.llm-chart-panel {
+  background: #161618;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.llm-chart-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 7px 12px;
+  background: #232325;
+  border-bottom: 1px solid var(--border);
+}
+.itl-canvas-wrap { position: relative; }
+#itl-canvas { display: block; width: 100%; height: 220px; }
+.llm-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 10px;
+}
+.llm-box {
+  background: #1d1d1f;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.llm-box h3 { font-size: 12px; font-weight: 600; color: var(--text-strong); margin-bottom: 8px; }
+.kv-row {
+  display: flex;
+  justify-content: space-between;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+}
+.kv-row:last-child { border-bottom: none; }
+.kv-val { font-family: var(--mono); color: var(--text-strong); }

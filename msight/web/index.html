@@ -53,7 +53,8 @@
     <section class="pane dock-pane">
       <div class="dock-header">
         <div class="dock-tabs" id="dock-tabs">
-          <button class="dock-tab active" data-dock="kernels">Compute Kernels</button>
+          <button class="dock-tab active" data-dock="llm">LLM Inference</button>
+          <button class="dock-tab" data-dock="kernels">Compute Kernels</button>
           <button class="dock-tab" data-dock="memory3d">3D Memory &amp; Accel Structure</button>
           <button class="dock-tab" data-dock="diagnostics">Diagnostics</button>
           <button class="dock-tab" data-dock="stacks">Bubble Call Stacks</button>
@@ -65,7 +66,24 @@
         </div>
       </div>
 
-      <div id="dock-kernels" class="dock-body">
+      <div id="dock-llm" class="dock-body">
+        <div class="llm-wrap">
+          <div id="llm-cards" class="llm-cards"></div>
+          <div class="llm-chart-panel">
+            <div class="llm-chart-head">
+              <span class="pane-title">Per-Token / Decode Step Latency Waterfall (ITL)</span>
+              <span id="itl-meta" class="mono-dim"></span>
+            </div>
+            <div class="itl-canvas-wrap">
+              <canvas id="itl-canvas"></canvas>
+              <div id="itl-tooltip" class="tooltip hidden"></div>
+            </div>
+          </div>
+          <div id="llm-detail-grid" class="llm-detail-grid"></div>
+        </div>
+      </div>
+
+      <div id="dock-kernels" class="dock-body hidden">
         <div class="table-scroll">
           <table id="kernel-table" class="ns-table">
             <thead>

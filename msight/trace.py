@@ -25,6 +25,7 @@ class TraceBundle:
     telemetry: list[dict[str, Any]] = field(default_factory=list)
     ranges: list[dict[str, Any]] = field(default_factory=list)
     marks: list[dict[str, Any]] = field(default_factory=list)
+    tokens: list[dict[str, Any]] = field(default_factory=list)
     t0_ns: int = 0
     t_end_ns: int = 0
 
@@ -64,6 +65,7 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
 
     bundle_name = name or os.path.basename(os.path.normpath(path))
     bundle = TraceBundle(path=os.path.abspath(path), name=bundle_name)
+    sym_tables: dict[int, dict[int, str]] = {}
 
     for fp in files:
         with open(fp, "r", encoding="utf-8", errors="replace") as f:
@@ -76,7 +78,10 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
                 except json.JSONDecodeError:
                     continue
                 t = rec.get("t")
-                if t == "meta":
+                if t == "sym":
+                    pid = int(rec.get("pid", 0))
+                    sym_tables.setdefault(pid, {})[int(rec.get("id", 0))] = str(rec.get("k") or "unknown")
+                elif t == "meta":
                     bundle.metas.append(rec)
                 elif t == "cb":
                     bundle.command_buffers.append(rec)
@@ -96,6 +101,21 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
                     bundle.ranges.append(rec)
                 elif t == "mark":
                     bundle.marks.append(rec)
+                elif t == "tok":
+                    bundle.tokens.append(rec)
+
+    # Resolve interned integer kernel symbol IDs back to strings (backward compatible with string "k")
+    if sym_tables:
+        for e in bundle.encoders:
+            pid_syms = sym_tables.get(int(e.get("pid", 0)))
+            if not pid_syms:
+                continue
+            for d in e.get("dispatches") or ():
+                k = d.get("k")
+                if isinstance(k, int):
+                    d["k"] = pid_syms.get(k, f"sym_{k}")
+
+    bundle.tokens.sort(key=lambda tk: tk.get("ts_ns", 0))
 
     bundle.command_buffers.sort(
         key=lambda c: (c.get("gpu_start_ns") or c.get("commit_ns") or c.get("created_ns") or 0)
