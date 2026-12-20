@@ -442,6 +442,7 @@ static void gputrace_after_cb_commit(void) {
 @property (nonatomic, assign) NSUInteger maxThreadsPerTG;
 @property (nonatomic, assign) NSUInteger simdWidth;
 @property (nonatomic, assign) NSUInteger staticTGMem;
+@property (nonatomic, assign) NSUInteger argCount;
 @end
 @implementation MSightPSOInfo @end
 
@@ -454,9 +455,14 @@ static void gputrace_after_cb_commit(void) {
 @property (nonatomic, assign) NSUInteger maxThreadsPerTG;
 @property (nonatomic, assign) NSUInteger tgMemBytes;
 @property (nonatomic, assign) NSUInteger boundBufCount;
+@property (nonatomic, assign) NSUInteger boundTexCount;
+@property (nonatomic, assign) NSUInteger boundSamplerCount;
+@property (nonatomic, assign) NSUInteger argCount;
 @property (nonatomic, assign) uint64_t boundBytes;
 @property (nonatomic, assign) BOOL byThreads;
 @property (nonatomic, assign) BOOL indirect;
+@property (nonatomic, strong) id<MTLBuffer> indirectBuf;
+@property (nonatomic, assign) NSUInteger indirectOffset;
 @end
 @implementation MSightDispatchRec @end
 
@@ -471,6 +477,8 @@ static void gputrace_after_cb_commit(void) {
     uint64_t _bufSizes[32];
     BOOL _bufBound[32];
     NSUInteger _tgMemByIdx[32];
+    BOOL _texBound[32];
+    BOOL _samplerBound[16];
 }
 @property (nonatomic, assign) uint64_t encId;
 @property (nonatomic, assign) uint64_t cbId;
@@ -512,6 +520,16 @@ static void gputrace_after_cb_commit(void) {
     NSUInteger s = 0;
     for (int i = 0; i < 32; i++) s += _tgMemByIdx[i];
     return s;
+}
+- (NSUInteger)totalBoundTexCount {
+    NSUInteger c = 0;
+    for (int i = 0; i < 32; i++) if (_texBound[i]) c++;
+    return c;
+}
+- (NSUInteger)totalBoundSamplerCount {
+    NSUInteger c = 0;
+    for (int i = 0; i < 16; i++) if (_samplerBound[i]) c++;
+    return c;
 }
 @end
 
@@ -634,10 +652,16 @@ static MethodTable tbl_enc_setBuf;
 static MethodTable tbl_enc_setBufs;
 static MethodTable tbl_enc_setBytes;
 static MethodTable tbl_enc_setTGMem;
+static MethodTable tbl_enc_setTex;
+static MethodTable tbl_enc_setTexs;
+static MethodTable tbl_enc_setSampler;
 static MethodTable tbl_enc_dispatchTG;
 static MethodTable tbl_enc_dispatchT;
 static MethodTable tbl_enc_dispatchIndirect;
 static MethodTable tbl_enc_endEncoding;
+
+static MethodTable tbl_heap_newBuf;
+static MethodTable tbl_heap_newBufOff;
 
 static MethodTable tbl_blit_copyBuf;
 static MethodTable tbl_blit_fillBuf;
@@ -669,6 +693,7 @@ static void hook_queue_class(Class cls);
 static void hook_cb_class(Class cls);
 static void hook_compute_enc_class(Class cls);
 static void hook_blit_enc_class(Class cls);
+static void hook_heap_class(Class cls);
 static void hook_mtl4_queue_class(Class cls);
 static void hook_mtl4_cb_class(Class cls);
 static void hook_mtl4_compute_enc_class(Class cls);
@@ -805,6 +830,20 @@ static void emit_completed_cb_values(MSightCBRec *rec,
                     e.cpuStartNs, e.cpuEndNs, eGpuStart, eGpuEnd);
             for (NSUInteger i = 0; i < nd; i++) {
                 MSightDispatchRec *d = e.dispatches[i];
+                /* Resolve indirect dispatch threadgroup grid dimensions post-GPU completion */
+                if (d.indirect && d.indirectBuf) {
+                    if (d.indirectBuf.storageMode != MTLStorageModePrivate &&
+                        d.indirectBuf.contents != NULL &&
+                        d.indirectOffset + sizeof(MTLDispatchThreadgroupsIndirectArguments) <= d.indirectBuf.length) {
+                        const MTLDispatchThreadgroupsIndirectArguments *ia =
+                            (const MTLDispatchThreadgroupsIndirectArguments *)((const uint8_t *)d.indirectBuf.contents + d.indirectOffset);
+                        d.gx = ia->threadgroupsPerGrid[0];
+                        d.gy = ia->threadgroupsPerGrid[1];
+                        d.gz = ia->threadgroupsPerGrid[2];
+                        d.totalThreads = (d.gx * d.gy * d.gz) * (d.tx * d.ty * d.tz);
+                    }
+                    d.indirectBuf = nil;
+                }
                 if (i > 0) fputc(',', g_trace_fp);
                 fprintf(g_trace_fp,
                         "{\"k\":%llu,\"grid\":[%lu,%lu,%lu],\"tg\":[%lu,%lu,%lu],\"threads\":%lu,"
@@ -818,6 +857,9 @@ static void emit_completed_cb_values(MSightCBRec *rec,
                         (unsigned long)d.boundBufCount,
                         d.boundBytes);
                 if (d.tgMemBytes > 0) fprintf(g_trace_fp, ",\"tg_mem\":%lu", (unsigned long)d.tgMemBytes);
+                if (d.boundTexCount > 0) fprintf(g_trace_fp, ",\"texs\":%lu", (unsigned long)d.boundTexCount);
+                if (d.boundSamplerCount > 0) fprintf(g_trace_fp, ",\"samplers\":%lu", (unsigned long)d.boundSamplerCount);
+                if (d.argCount > 0) fprintf(g_trace_fp, ",\"args\":%lu", (unsigned long)d.argCount);
                 if (d.byThreads) fputs(",\"by_threads\":true", g_trace_fp);
                 if (d.indirect) fputs(",\"indirect\":true", g_trace_fp);
                 fputc('}', g_trace_fp);
@@ -1185,6 +1227,8 @@ static void emit_completed_cb(id<MTLCommandBuffer> cb, MSightCBRec *rec) {
     d.maxThreadsPerTG = _psoInfo ? _psoInfo.maxThreadsPerTG : (_pso ? _pso.maxTotalThreadsPerThreadgroup : 1024);
     NSUInteger tgMem = _psoInfo ? _psoInfo.staticTGMem : 0;
     NSUInteger bufs = 0;
+    NSUInteger texs = 0;
+    NSUInteger samplers = 0;
     uint64_t bytes = 0;
     for (int i = 0; i < 32; i++) {
         if (_hasTgMem[i]) tgMem += _tgMem[i];
@@ -1192,9 +1236,16 @@ static void emit_completed_cb(id<MTLCommandBuffer> cb, MSightCBRec *rec) {
             bufs++;
             bytes += _buffers[i].length;
         }
+        if (_hasTex[i] && _textures[i]) texs++;
+    }
+    for (int i = 0; i < 16; i++) {
+        if (_hasSampler[i] && _samplers[i]) samplers++;
     }
     d.tgMemBytes = tgMem;
     d.boundBufCount = bufs;
+    d.boundTexCount = texs;
+    d.boundSamplerCount = samplers;
+    d.argCount = _psoInfo ? _psoInfo.argCount : 0;
     d.boundBytes = bytes;
     d.byThreads = byThreads;
     d.indirect = indirect;
@@ -1224,7 +1275,10 @@ static void emit_completed_cb(id<MTLCommandBuffer> cb, MSightCBRec *rec) {
                          threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
     if (_dispatchCount > 0) [self splitForNextDispatch];
     _dispatchCount++;
-    [_currentEncRec.dispatches addObject:[self makeDispatchRecGrid:MTLSizeMake(0, 0, 0) tg:threadsPerThreadgroup byThreads:NO indirect:YES]];
+    MSightDispatchRec *dr = [self makeDispatchRecGrid:MTLSizeMake(0, 0, 0) tg:threadsPerThreadgroup byThreads:NO indirect:YES];
+    dr.indirectBuf = indirectBuffer;
+    dr.indirectOffset = indirectBufferOffset;
+    [_currentEncRec.dispatches addObject:dr];
     tl_internal_depth++;
     [_realEncoder dispatchThreadgroupsWithIndirectBuffer:indirectBuffer
                                     indirectBufferOffset:indirectBufferOffset
@@ -1257,7 +1311,7 @@ static void emit_completed_cb(id<MTLCommandBuffer> cb, MSightCBRec *rec) {
  * Hooked Device Methods (Metal 3 + Metal 4 + Live Buffer Lifecycle)
  * ============================================================================ */
 
-static void tag_pso(id<MTLComputePipelineState> pso, NSString *fnName, NSString *label) {
+static void tag_pso(id<MTLComputePipelineState> pso, NSString *fnName, NSString *label, MTLComputePipelineReflection *refl) {
     if (!pso) return;
     MSightPSOInfo *info = [MSightPSOInfo new];
     info.name = fnName ?: (label ?: (pso.label ?: @"unknown_kernel"));
@@ -1265,6 +1319,9 @@ static void tag_pso(id<MTLComputePipelineState> pso, NSString *fnName, NSString 
     info.maxThreadsPerTG = pso.maxTotalThreadsPerThreadgroup;
     info.simdWidth = pso.threadExecutionWidth;
     info.staticTGMem = pso.staticThreadgroupMemoryLength;
+    if (refl && [refl respondsToSelector:@selector(bindings)]) {
+        info.argCount = refl.bindings.count;
+    }
     objc_setAssociatedObject(pso, &kMSightPSOKey, info, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
@@ -1341,7 +1398,7 @@ static id my_dev_newQueueMax(id self, SEL _cmd, NSUInteger maxCount) {
 static id my_dev_newPSO_fn_err(id self, SEL _cmd, id<MTLFunction> fn, NSError **err) {
     IMP orig = table_get(&tbl_dev_newPSO_fn_err, object_getClass(self));
     id<MTLComputePipelineState> pso = ((id(*)(id, SEL, id, NSError **))orig)(self, _cmd, fn, err);
-    if (pso) tag_pso(pso, fn.name, fn.label);
+    if (pso) tag_pso(pso, fn.name, fn.label, nil);
     return pso;
 }
 
@@ -1350,7 +1407,7 @@ static id my_dev_newPSO_fn_opt_refl_err(id self, SEL _cmd, id<MTLFunction> fn,
     IMP orig = table_get(&tbl_dev_newPSO_fn_opt_refl_err, object_getClass(self));
     id<MTLComputePipelineState> pso = ((id(*)(id, SEL, id, MTLPipelineOption, MTLComputePipelineReflection **, NSError **))orig)(
         self, _cmd, fn, opt, refl, err);
-    if (pso) tag_pso(pso, fn.name, fn.label);
+    if (pso) tag_pso(pso, fn.name, fn.label, refl ? *refl : nil);
     return pso;
 }
 
@@ -1359,7 +1416,7 @@ static id my_dev_newPSO_desc_opt_refl_err(id self, SEL _cmd, MTLComputePipelineD
     IMP orig = table_get(&tbl_dev_newPSO_desc_opt_refl_err, object_getClass(self));
     id<MTLComputePipelineState> pso = ((id(*)(id, SEL, id, MTLPipelineOption, MTLComputePipelineReflection **, NSError **))orig)(
         self, _cmd, desc, opt, refl, err);
-    if (pso) tag_pso(pso, desc.computeFunction.name, desc.label);
+    if (pso) tag_pso(pso, desc.computeFunction.name, desc.label, refl ? *refl : nil);
     return pso;
 }
 
@@ -1368,7 +1425,7 @@ static void my_dev_newPSO_fn_ch(id self, SEL _cmd, id<MTLFunction> fn, MTLNewCom
     NSString *fnName = [fn.name copy];
     NSString *fnLabel = [fn.label copy];
     MTLNewComputePipelineStateCompletionHandler wrapped = ^(id<MTLComputePipelineState> pso, NSError *err) {
-        if (pso) tag_pso(pso, fnName, fnLabel);
+        if (pso) tag_pso(pso, fnName, fnLabel, nil);
         if (ch) ch(pso, err);
     };
     ((void(*)(id, SEL, id, id))orig)(self, _cmd, fn, wrapped);
@@ -1381,7 +1438,7 @@ static void my_dev_newPSO_fn_opt_ch(id self, SEL _cmd, id<MTLFunction> fn, MTLPi
     NSString *fnLabel = [fn.label copy];
     MTLNewComputePipelineStateWithReflectionCompletionHandler wrapped =
         ^(id<MTLComputePipelineState> pso, MTLComputePipelineReflection *refl, NSError *err) {
-            if (pso) tag_pso(pso, fnName, fnLabel);
+            if (pso) tag_pso(pso, fnName, fnLabel, refl);
             if (ch) ch(pso, refl, err);
         };
     ((void(*)(id, SEL, id, MTLPipelineOption, id))orig)(self, _cmd, fn, opt, wrapped);
@@ -1394,7 +1451,7 @@ static void my_dev_newPSO_desc_opt_ch(id self, SEL _cmd, MTLComputePipelineDescr
     NSString *dLabel = [desc.label copy];
     MTLNewComputePipelineStateWithReflectionCompletionHandler wrapped =
         ^(id<MTLComputePipelineState> pso, MTLComputePipelineReflection *refl, NSError *err) {
-            if (pso) tag_pso(pso, fnName, dLabel);
+            if (pso) tag_pso(pso, fnName, dLabel, refl);
             if (ch) ch(pso, refl, err);
         };
     ((void(*)(id, SEL, id, MTLPipelineOption, id))orig)(self, _cmd, desc, opt, wrapped);
@@ -1422,10 +1479,33 @@ static id my_dev_newBuf_nocopy(id self, SEL _cmd, void *ptr, NSUInteger length, 
     return b;
 }
 
+static id my_heap_newBuf(id self, SEL _cmd, NSUInteger length, MTLResourceOptions opts) {
+    IMP orig = table_get(&tbl_heap_newBuf, object_getClass(self));
+    id b = ((id(*)(id, SEL, NSUInteger, MTLResourceOptions))orig)(self, _cmd, length, opts);
+    if (b && tl_internal_depth == 0) {
+        id<MTLDevice> dev = [(id<MTLHeap>)self device];
+        track_buffer_alloc(dev, b, length, opts, "heap_buf");
+    }
+    return b;
+}
+
+static id my_heap_newBufOff(id self, SEL _cmd, NSUInteger length, MTLResourceOptions opts, NSUInteger offset) {
+    IMP orig = table_get(&tbl_heap_newBufOff, object_getClass(self));
+    id b = ((id(*)(id, SEL, NSUInteger, MTLResourceOptions, NSUInteger))orig)(self, _cmd, length, opts, offset);
+    if (b && tl_internal_depth == 0) {
+        id<MTLDevice> dev = [(id<MTLHeap>)self device];
+        track_buffer_alloc(dev, b, length, opts, "heap_buf");
+    }
+    return b;
+}
+
 static id my_dev_newHeap(id self, SEL _cmd, MTLHeapDescriptor *desc) {
     IMP orig = table_get(&tbl_dev_newHeap, object_getClass(self));
     id h = ((id(*)(id, SEL, id))orig)(self, _cmd, desc);
-    if (h && desc) track_buffer_alloc(self, h, desc.size, desc.resourceOptions, "heap");
+    if (h) {
+        if (tl_internal_depth == 0) hook_heap_class(object_getClass(h));
+        if (desc) track_buffer_alloc(self, h, desc.size, desc.resourceOptions, "heap");
+    }
     return h;
 }
 
@@ -1737,10 +1817,19 @@ static void my_cb_waitCompleted(id self, SEL _cmd) {
     uint64_t t0 = rec ? now_ns() : 0;
     IMP orig = table_get(&tbl_cb_waitCompleted, object_getClass(self));
     ((void(*)(id, SEL))orig)(self, _cmd);
-    if (rec) {
+    if (rec && rec.captured) {
+        uint64_t t1 = now_ns();
         rec.waitStartNs = t0;
-        rec.waitEndNs = now_ns();
+        rec.waitEndNs = t1;
         rec.waitKind = @"completed";
+        /* Emit a dedicated sync event because Metal fires addCompletedHandler:
+         * before waitUntilCompleted returns, so the CB record is already serialized. */
+        char buf[256];
+        snprintf(buf, sizeof(buf),
+                 "{\"t\":\"sync\",\"pid\":%d,\"tid\":%llu,\"cb_id\":%llu,"
+                 "\"wait_start_ns\":%llu,\"wait_end_ns\":%llu,\"wait_kind\":\"completed\"}",
+                 (int)getpid(), current_tid(), rec.cbId, t0, t1);
+        write_raw_line(buf);
     }
 }
 
@@ -1749,10 +1838,19 @@ static void my_cb_waitScheduled(id self, SEL _cmd) {
     uint64_t t0 = rec ? now_ns() : 0;
     IMP orig = table_get(&tbl_cb_waitScheduled, object_getClass(self));
     ((void(*)(id, SEL))orig)(self, _cmd);
-    if (rec && rec.waitStartNs == 0) {
-        rec.waitStartNs = t0;
-        rec.waitEndNs = now_ns();
-        rec.waitKind = @"scheduled";
+    if (rec && rec.captured) {
+        uint64_t t1 = now_ns();
+        if (rec.waitStartNs == 0) {
+            rec.waitStartNs = t0;
+            rec.waitEndNs = t1;
+            rec.waitKind = @"scheduled";
+        }
+        char buf[256];
+        snprintf(buf, sizeof(buf),
+                 "{\"t\":\"sync\",\"pid\":%d,\"tid\":%llu,\"cb_id\":%llu,"
+                 "\"wait_start_ns\":%llu,\"wait_end_ns\":%llu,\"wait_kind\":\"scheduled\"}",
+                 (int)getpid(), current_tid(), rec.cbId, t0, t1);
+        write_raw_line(buf);
     }
 }
 
@@ -1829,7 +1927,39 @@ static void my_enc_setTGMem(id self, SEL _cmd, NSUInteger len, NSUInteger idx) {
     ((void(*)(id, SEL, NSUInteger, NSUInteger))orig)(self, _cmd, len, idx);
 }
 
-static void log_dispatch_on_rec(MSightEncoderRec *rec, MTLSize g, MTLSize tg, BOOL byThreads, BOOL indirect) {
+static void my_enc_setTex(id self, SEL _cmd, id<MTLTexture> tex, NSUInteger idx) {
+    if (tl_internal_depth == 0 && idx < 32) {
+        MSightEncoderRec *rec = objc_getAssociatedObject(self, &kMSightEncKey);
+        if (rec) rec->_texBound[idx] = (tex != nil);
+    }
+    IMP orig = table_get(&tbl_enc_setTex, object_getClass(self));
+    ((void(*)(id, SEL, id, NSUInteger))orig)(self, _cmd, tex, idx);
+}
+
+static void my_enc_setTexs(id self, SEL _cmd, const id<MTLTexture> *texs, NSRange range) {
+    if (tl_internal_depth == 0) {
+        MSightEncoderRec *rec = objc_getAssociatedObject(self, &kMSightEncKey);
+        if (rec) {
+            for (NSUInteger i = 0; i < range.length; i++) {
+                NSUInteger idx = range.location + i;
+                if (idx < 32) rec->_texBound[idx] = (texs[i] != nil);
+            }
+        }
+    }
+    IMP orig = table_get(&tbl_enc_setTexs, object_getClass(self));
+    ((void(*)(id, SEL, const id *, NSRange))orig)(self, _cmd, texs, range);
+}
+
+static void my_enc_setSampler(id self, SEL _cmd, id<MTLSamplerState> smp, NSUInteger idx) {
+    if (tl_internal_depth == 0 && idx < 16) {
+        MSightEncoderRec *rec = objc_getAssociatedObject(self, &kMSightEncKey);
+        if (rec) rec->_samplerBound[idx] = (smp != nil);
+    }
+    IMP orig = table_get(&tbl_enc_setSampler, object_getClass(self));
+    ((void(*)(id, SEL, id, NSUInteger))orig)(self, _cmd, smp, idx);
+}
+
+static MSightDispatchRec *log_dispatch_on_rec(MSightEncoderRec *rec, MTLSize g, MTLSize tg, BOOL byThreads, BOOL indirect) {
     MSightDispatchRec *d = [MSightDispatchRec new];
     MSightPSOInfo *info = rec.currentPSO;
     d.kernelName = info.name ?: @"unknown_kernel";
@@ -1842,10 +1972,14 @@ static void log_dispatch_on_rec(MSightEncoderRec *rec, MTLSize g, MTLSize tg, BO
     d.maxThreadsPerTG = info ? info.maxThreadsPerTG : 1024;
     d.tgMemBytes = (info ? info.staticTGMem : 0) + [rec totalTGMemBytes];
     d.boundBufCount = [rec totalBoundBufCount];
+    d.boundTexCount = [rec totalBoundTexCount];
+    d.boundSamplerCount = [rec totalBoundSamplerCount];
+    d.argCount = info ? info.argCount : 0;
     d.boundBytes = [rec totalBoundBytes];
     d.byThreads = byThreads;
     d.indirect = indirect;
     [rec.dispatches addObject:d];
+    return d;
 }
 
 static void my_enc_dispatchTG(id self, SEL _cmd, MTLSize g, MTLSize tg) {
@@ -1869,7 +2003,11 @@ static void my_enc_dispatchT(id self, SEL _cmd, MTLSize t, MTLSize tg) {
 static void my_enc_dispatchIndirect(id self, SEL _cmd, id<MTLBuffer> ib, NSUInteger off, MTLSize tg) {
     if (tl_internal_depth == 0) {
         MSightEncoderRec *rec = objc_getAssociatedObject(self, &kMSightEncKey);
-        if (rec) log_dispatch_on_rec(rec, MTLSizeMake(0, 0, 0), tg, NO, YES);
+        if (rec) {
+            MSightDispatchRec *dr = log_dispatch_on_rec(rec, MTLSizeMake(0, 0, 0), tg, NO, YES);
+            dr.indirectBuf = ib;
+            dr.indirectOffset = off;
+        }
     }
     IMP orig = table_get(&tbl_enc_dispatchIndirect, object_getClass(self));
     ((void(*)(id, SEL, id, NSUInteger, MTLSize))orig)(self, _cmd, ib, off, tg);
@@ -2258,11 +2396,22 @@ static void hook_compute_enc_class(Class cls) {
     swizzle_method(cls, @selector(setBuffers:offsets:withRange:), (IMP)my_enc_setBufs, &tbl_enc_setBufs);
     swizzle_method(cls, @selector(setBytes:length:atIndex:), (IMP)my_enc_setBytes, &tbl_enc_setBytes);
     swizzle_method(cls, @selector(setThreadgroupMemoryLength:atIndex:), (IMP)my_enc_setTGMem, &tbl_enc_setTGMem);
+    swizzle_method(cls, @selector(setTexture:atIndex:), (IMP)my_enc_setTex, &tbl_enc_setTex);
+    swizzle_method(cls, @selector(setTextures:withRange:), (IMP)my_enc_setTexs, &tbl_enc_setTexs);
+    swizzle_method(cls, @selector(setSamplerState:atIndex:), (IMP)my_enc_setSampler, &tbl_enc_setSampler);
     swizzle_method(cls, @selector(dispatchThreadgroups:threadsPerThreadgroup:), (IMP)my_enc_dispatchTG, &tbl_enc_dispatchTG);
     swizzle_method(cls, @selector(dispatchThreads:threadsPerThreadgroup:), (IMP)my_enc_dispatchT, &tbl_enc_dispatchT);
     swizzle_method(cls, @selector(dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:),
                    (IMP)my_enc_dispatchIndirect, &tbl_enc_dispatchIndirect);
     swizzle_method(cls, @selector(endEncoding), (IMP)my_enc_endEncoding, &tbl_enc_endEncoding);
+    os_unfair_lock_unlock(&g_swizzle_lock);
+}
+
+static void hook_heap_class(Class cls) {
+    if (!cls) return;
+    os_unfair_lock_lock(&g_swizzle_lock);
+    swizzle_method(cls, @selector(newBufferWithLength:options:), (IMP)my_heap_newBuf, &tbl_heap_newBuf);
+    swizzle_method(cls, @selector(newBufferWithLength:options:offset:), (IMP)my_heap_newBufOff, &tbl_heap_newBufOff);
     os_unfair_lock_unlock(&g_swizzle_lock);
 }
 
@@ -2384,6 +2533,147 @@ void msight_flush(void) {
 }
 
 /* ============================================================================
+ * Continuous Lock-Free Native Stack Sampler (SIGPROF + ITIMER_PROF)
+ * ============================================================================ */
+
+#define NAT_RING_CAP 2048
+#define NAT_MAX_FRAMES 16
+
+typedef struct {
+    atomic_uint ready; /* 0=empty, 1=writing, 2=ready */
+    uint64_t ts_ns;
+    uint64_t tid;
+    int depth;
+    void *frames[NAT_MAX_FRAMES];
+} NatStackSlot;
+
+static NatStackSlot g_nat_ring[NAT_RING_CAP];
+static atomic_uint g_nat_write_idx = 0;
+static atomic_uint g_nat_read_idx = 0;
+static pthread_t g_nat_thread;
+static atomic_bool g_nat_sampler_running = false;
+static int g_nat_hz = 100;
+
+static void handle_sigprof(int sig) {
+    (void)sig;
+    if (atomic_load_explicit(&g_shutdown, memory_order_relaxed)) return;
+    if (!atomic_load_explicit(&g_capture_enabled, memory_order_relaxed)) return;
+
+    unsigned int w = atomic_load_explicit(&g_nat_write_idx, memory_order_relaxed);
+    for (;;) {
+        unsigned int r = atomic_load_explicit(&g_nat_read_idx, memory_order_acquire);
+        if ((w - r) >= (NAT_RING_CAP - 1)) {
+            return; /* ring full — drop sample safely without advancing write index */
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &g_nat_write_idx, &w, w + 1, memory_order_acq_rel, memory_order_relaxed)) {
+            break;
+        }
+    }
+    NatStackSlot *slot = &g_nat_ring[w & (NAT_RING_CAP - 1)];
+    atomic_store_explicit(&slot->ready, 1, memory_order_relaxed);
+    slot->ts_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t tid = 0;
+    pthread_threadid_np(NULL, &tid);
+    slot->tid = tid;
+    slot->depth = backtrace(slot->frames, NAT_MAX_FRAMES);
+    atomic_store_explicit(&slot->ready, 2, memory_order_release);
+}
+
+static void drain_native_stack_ring(void) {
+    int drained = 0;
+    while (drained < 512) {
+        unsigned int ridx = atomic_load_explicit(&g_nat_read_idx, memory_order_relaxed);
+        unsigned int widx = atomic_load_explicit(&g_nat_write_idx, memory_order_relaxed);
+        if (ridx == widx) break;
+
+        NatStackSlot *slot = &g_nat_ring[ridx & (NAT_RING_CAP - 1)];
+        if (atomic_load_explicit(&slot->ready, memory_order_acquire) != 2) break;
+
+        int pid = (int)getpid();
+        os_unfair_lock_lock(&g_write_lock);
+        ensure_trace_file_locked();
+        if (g_trace_fp) {
+            int emitted = 0;
+            char frameBuf[12][256];
+            for (int i = 2; i < slot->depth && emitted < 12; i++) {
+                Dl_info dl;
+                if (dladdr(slot->frames[i], &dl) && dl.dli_sname) {
+                    if (dl.dli_fname && strstr(dl.dli_fname, "libmsight.dylib")) continue;
+                    const char *img = dl.dli_fname ? strrchr(dl.dli_fname, '/') : NULL;
+                    img = img ? img + 1 : (dl.dli_fname ?: "?");
+                    snprintf(frameBuf[emitted], sizeof(frameBuf[emitted]), "%s:%s", img, dl.dli_sname);
+                    emitted++;
+                }
+            }
+            if (emitted > 0) {
+                fprintf(g_trace_fp, "{\"t\":\"natstack\",\"pid\":%d,\"tid\":%llu,\"ts_ns\":%llu,\"frames\":[",
+                        pid, slot->tid, slot->ts_ns);
+                for (int i = 0; i < emitted; i++) {
+                    if (i > 0) fputc(',', g_trace_fp);
+                    json_write_escaped(g_trace_fp, frameBuf[i]);
+                }
+                fputs("]}\n", g_trace_fp);
+            }
+        }
+        os_unfair_lock_unlock(&g_write_lock);
+
+        atomic_store_explicit(&slot->ready, 0, memory_order_release);
+        atomic_store_explicit(&g_nat_read_idx, ridx + 1, memory_order_relaxed);
+        drained++;
+    }
+}
+
+static void *native_stack_consumer_main(void *arg) {
+    (void)arg;
+    /* Block SIGPROF on the consumer thread itself so it doesn't sample itself */
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGPROF);
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+
+    while (!atomic_load_explicit(&g_shutdown, memory_order_relaxed)) {
+        drain_native_stack_ring();
+        usleep(20000); /* 20 ms */
+    }
+    drain_native_stack_ring();
+    return NULL;
+}
+
+static void start_native_stack_sampler(void) {
+    if (atomic_exchange(&g_nat_sampler_running, true)) return;
+    for (int i = 0; i < NAT_RING_CAP; i++) {
+        atomic_store_explicit(&g_nat_ring[i].ready, 0, memory_order_relaxed);
+    }
+    atomic_store_explicit(&g_nat_write_idx, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_nat_read_idx, 0, memory_order_relaxed);
+
+    pthread_create(&g_nat_thread, NULL, native_stack_consumer_main, NULL);
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_sigprof;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGPROF, &sa, NULL);
+
+    int usec = 1000000 / (g_nat_hz > 10 ? g_nat_hz : 100);
+    struct itimerval it;
+    it.it_interval.tv_sec = 0;
+    it.it_interval.tv_usec = usec;
+    it.it_value.tv_sec = 0;
+    it.it_value.tv_usec = usec;
+    setitimer(ITIMER_PROF, &it, NULL);
+}
+
+static void stop_native_stack_sampler(void) {
+    if (!atomic_exchange(&g_nat_sampler_running, false)) return;
+    struct itimerval it;
+    memset(&it, 0, sizeof(it));
+    setitimer(ITIMER_PROF, &it, NULL);
+    pthread_join(g_nat_thread, NULL);
+}
+
+/* ============================================================================
  * Lifecycle: Constructor, Fork Handler, Signals, Destructor
  * ============================================================================ */
 
@@ -2404,6 +2694,10 @@ static void after_fork_child(void) {
     g_sym_table = nil;
     atomic_store(&g_next_sym_id, 1);
     atomic_store(&g_resident_dumped, false);
+    atomic_store(&g_nat_sampler_running, false);
+    if (atomic_load_explicit(&g_native_stacks, memory_order_relaxed)) {
+        start_native_stack_sampler();
+    }
 }
 
 static void write_metadata_header(id<MTLDevice> dev) {
@@ -2476,6 +2770,11 @@ static void msight_init(void) {
     const char *natStacks = getenv("MSIGHT_NATIVE_STACKS");
     if (natStacks && (natStacks[0] == '1' || natStacks[0] == 't' || natStacks[0] == 'T')) {
         atomic_store(&g_native_stacks, true);
+        const char *natHz = getenv("MSIGHT_NATIVE_HZ");
+        if (natHz) {
+            int hz = atoi(natHz);
+            if (hz >= 10 && hz <= 500) g_nat_hz = hz;
+        }
     }
 
     const char *gpuTraceOut = getenv("MSIGHT_GPUTRACE_OUT");
@@ -2555,11 +2854,16 @@ static void msight_init(void) {
         }
         tl_internal_depth--;
     }
+
+    if (atomic_load_explicit(&g_native_stacks, memory_order_relaxed)) {
+        start_native_stack_sampler();
+    }
 }
 
 __attribute__((destructor))
 static void msight_fini(void) {
     atomic_store(&g_shutdown, true);
+    stop_native_stack_sampler();
     os_unfair_lock_lock(&g_write_lock);
     if (g_trace_fp) {
         fflush(g_trace_fp);

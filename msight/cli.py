@@ -142,6 +142,8 @@ def cmd_record(args: argparse.Namespace) -> int:
     env["MSIGHT_PER_DISPATCH"] = "1" if args.per_dispatch else "0"
     env["MSIGHT_TRACK_BUFFERS"] = "0" if args.no_buffers else "1"
     env["MSIGHT_NATIVE_STACKS"] = "1" if args.native_stacks else "0"
+    if args.native_stacks:
+        env["MSIGHT_NATIVE_HZ"] = str(int(args.native_hz))
     if args.tag:
         env["MSIGHT_PROCESS_TAG"] = args.tag
 
@@ -169,7 +171,7 @@ def cmd_record(args: argparse.Namespace) -> int:
     if not args.no_py_stacks:
         extras.append(f"py-stacks@{int(args.stack_hz)}Hz")
     if args.native_stacks:
-        extras.append("native-stacks")
+        extras.append(f"native-stacks@{int(args.native_hz)}Hz")
     if not args.no_telemetry:
         extras.append("hw-telemetry")
     if args.gputrace:
@@ -303,28 +305,37 @@ def _print_summary(trace_path: str, top_k: int = 20, as_json: bool = False) -> i
         )
 
     print(f"\n[3] Top {min(top_k, len(res['kernels']))} Hot Metal Kernels")
-    print(f"  {'Kernel':<40} {'Calls':>6} {'Total ms':>9} {'%GPU':>6} {'Avg µs':>8} {'SIMD%':>6} {'BW GB/s':>8}")
-    print("  " + "-" * 89)
+    print(f"  {'Kernel':<34} {'Calls':>6} {'Total ms':>9} {'%GPU':>6} {'Avg µs':>8} {'SIMD%':>5} {'Occ%':>5} {'Reg':>4} {'BW GB/s':>8}")
+    print("  " + "-" * 100)
     for k in res["kernels"][:top_k]:
-        kname = k["name"] if len(k["name"]) <= 40 else k["name"][:37] + "..."
+        kname = k["name"] if len(k["name"]) <= 34 else k["name"][:31] + "..."
         bw = f"{k['est_bw_gbs']:7.1f}" if k["est_bw_gbs"] is not None else "    n/a"
         est_flag = "" if k["exact"] else "*"
+        occ = k.get("est_occupancy_pct", 100.0)
+        reg = {"Low": "Low", "Moderate": "Mod", "High": "High", "Severe": "Sev!"}.get(k.get("reg_pressure", "Low"), "Low")
         print(
-            f"  {kname:<40} {k['calls']:6d} {k['total_ms']:8.3f}{est_flag:1s} {k['pct_gpu']:5.1f}% "
-            f"{k['avg_us']:8.1f} {k['simd_eff_pct']:5.0f}% {bw:>8}"
+            f"  {kname:<34} {k['calls']:6d} {k['total_ms']:8.3f}{est_flag:1s} {k['pct_gpu']:5.1f}% "
+            f"{k['avg_us']:8.1f} {k['simd_eff_pct']:4.0f}% {occ:4.0f}% {reg:>4} {bw:>8}"
         )
     if any(not k["exact"] for k in res["kernels"][:top_k]):
         print("  (* estimated from multi-dispatch encoder pass; re-run with `--per-dispatch` for exact per-kernel hardware timing)")
 
     if res.get("bubble_hotspots"):
-        print(f"\n[4] CPU Call Stacks Inside GPU Idle Bubbles ({ov['pystack_bubble_samples']} idle samples / {ov['pystack_samples']} total)")
+        print(f"\n[4] Python Call Stacks Inside GPU Idle Bubbles ({ov['pystack_bubble_samples']} idle samples / {ov['pystack_samples']} total)")
         print(f"  {'Self %':>7} {'Incl %':>7} {'Samples':>8}  {'Python Frame (file:line func)'}")
         print("  " + "-" * 84)
         for h in res["bubble_hotspots"][:12]:
             print(f"  {h['self_pct']:6.1f}% {h['incl_pct']:6.1f}% {h['self_samples']:8d}  {h['frame']}")
 
+    if res.get("native_bubble_hotspots"):
+        print(f"\n[4b] Continuous Native CPU Stacks Inside GPU Idle Bubbles ({ov.get('natstack_bubble_samples', 0)} idle / {ov.get('natstack_samples', 0)} total)")
+        print(f"  {'Self %':>7} {'Incl %':>7} {'Samples':>8}  {'Native Frame (image:symbol)'}")
+        print("  " + "-" * 84)
+        for h in res["native_bubble_hotspots"][:12]:
+            print(f"  {h['self_pct']:6.1f}% {h['incl_pct']:6.1f}% {h['self_samples']:8d}  {h['frame']}")
+
     if res.get("native_hotspots"):
-        print("\n[4b] Native Commit Callsites After CPU-Starved Gaps")
+        print("\n[4c] Native Commit Callsites After CPU-Starved Gaps")
         for h in res["native_hotspots"][:8]:
             print(f"  {h['pct']:6.1f}% ({h['count']:4d}x)  {h['frame']}")
 
@@ -351,6 +362,15 @@ def _print_summary(trace_path: str, top_k: int = 20, as_json: bool = False) -> i
             print(f"  Measured Kernel BW     : weighted avg {rf['weighted_avg_bw_gbs']:.1f} GB/s ({rf['bw_efficiency_pct']:.1f}% of {rf['peak_bw_gbs']:.0f} GB/s ceiling, peak {rf['peak_measured_bw_gbs']:.1f} GB/s)")
         if rf.get("theo_dense_toks_per_sec") is not None and rf.get("resident_vram_gb", 0) >= 0.5:
             print(f"  Dense BW Ceiling (ref) : {rf['resident_vram_gb']:.2f} GB VRAM / {rf['peak_bw_gbs']:.0f} GB/s = {rf['theo_dense_ms_per_tok']:.1f} ms/tok ({rf['theo_dense_toks_per_sec']:.1f} tok/s max dense)")
+
+    if res.get("hw_counters"):
+        print(f"\n[5b] Imported Xcode GPU Hardware Counters ({ov.get('hw_counter_samples', 0)} rows)")
+        print(f"  {'Counter Channel':<38} {'Schema':<26} {'Avg':>10} {'Peak':>10} {'N':>6}")
+        print("  " + "-" * 94)
+        for hc in res["hw_counters"][:16]:
+            mname = hc["metric"] if len(hc["metric"]) <= 38 else hc["metric"][:35] + "..."
+            sname = hc["schema"] if len(hc["schema"]) <= 26 else hc["schema"][:23] + "..."
+            print(f"  {mname:<38} {sname:<26} {hc['avg']:10.2f} {hc['max']:10.2f} {hc['samples']:6d}")
 
     print("\n[6] Automated Bottleneck Diagnostics")
     for d in res["diagnostics"]:
@@ -413,6 +433,12 @@ def cmd_export(args: argparse.Namespace) -> int:
 def cmd_import_xctrace(args: argparse.Namespace) -> int:
     out = import_xctrace(args.input, args.output, tag=args.tag)
     print(f"[msight] Imported xctrace trace -> {out}")
+    return 0
+
+
+def cmd_attach_xctrace(args: argparse.Namespace) -> int:
+    out = import_xctrace(args.input, args.trace, counters_only=True)
+    print(f"[msight] Attached Xcode GPU hardware counters from {args.input} -> {out}/xctrace_counters.jsonl")
     return 0
 
 
@@ -776,7 +802,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-buffers", action="store_true", help="Disable MTLBuffer allocation/free tracking")
     sp.add_argument("--no-py-stacks", action="store_true", help="Disable synchronized Python call-stack sampling")
     sp.add_argument("--stack-hz", type=float, default=250.0, help="Python stack sampling frequency in Hz (default 250)")
-    sp.add_argument("--native-stacks", action="store_true", help="Capture native C/C++/Rust backtraces on CPU-starved CB commits")
+    sp.add_argument("--native-stacks", action="store_true", help="Enable continuous SIGPROF native C/C++/Rust/Swift CPU stack sampling + commit callsites")
+    sp.add_argument("--native-hz", type=int, default=100, help="Continuous native stack sampling frequency in Hz (default 100, range 10-500)")
     sp.add_argument("--no-telemetry", action="store_true", help="Disable unprivileged IOKit IOAccelerator GPU telemetry")
     sp.add_argument("--gputrace", default=None, help="Trigger an Xcode .gputrace capture for private shader ALU/memory/occupancy counters")
     sp.add_argument("--gputrace-skip", type=int, default=0, help="Skip N command buffers before starting .gputrace capture")
@@ -840,6 +867,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("-o", "--output", required=True, help="Output msight trace directory")
     sp.add_argument("--tag", default=None, help="Label for trace")
     sp.set_defaults(func=cmd_import_xctrace)
+
+    sp = sub.add_parser("attach-xctrace", help="Attach Xcode Instruments GPU hardware counters (.trace) onto an existing msight trace")
+    sp.add_argument("trace", help="Existing msight trace directory")
+    sp.add_argument("input", help="Path to Xcode Instruments .trace bundle")
+    sp.set_defaults(func=cmd_attach_xctrace)
 
     sp = sub.add_parser("ui", help="Open interactive Nsight-style Web UI (single trace or side-by-side diff)")
     sp.add_argument("trace_a", help="Primary trace directory")

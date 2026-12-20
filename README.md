@@ -5,12 +5,12 @@
 ██║╚██╔╝██║╚════██║██║██║   ██║██╔══██║   ██║
 ██║ ╚═╝ ██║███████║██║╚██████╔╝██║  ██║   ██║
 ╚═╝     ╚═╝╚══════╝╚═╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝
-Metal GPU Systems & Compute Profiler  v0.2.0
+Metal GPU Systems & Compute Profiler  v0.3.0
 ```
 
 # msight — Nsight-Style Metal GPU Systems & Compute Profiler
 
-**msight** is a full-featured Metal GPU profiler for Apple Silicon (M1–M5), modeled after **NVIDIA Nsight Systems (`nsys`) + Nsight Compute (`ncu`)**. It is built specifically to diagnose why one Apple Silicon LLM inference engine (such as `vllm-metal`) lags behind another (such as [`incoai/splash`](https://github.com/incoai/splash)).
+**msight** is a full-featured Metal GPU profiler for Apple Silicon (M1–M5), modeled after **NVIDIA Nsight Systems (`nsys`) + Nsight Compute (`ncu`)**. It works with any Metal / MLX / PyTorch MPS / llama.cpp / vllm-metal / Swift / Rust inference engine on macOS.
 
 ## Instant Demo (Zero Model Downloads)
 
@@ -33,9 +33,16 @@ Compiles the native Metal interposer + built-in transformer-block Metal benchmar
 - **Hardware GPU Timestamps (`MTLCounterSampleBuffer` / `GPUTimestamp`)**:
   - **Timeline Mode (default, Nsight Systems style)**: Near-zero perturbation pass-level hardware timestamps + full command buffer & dispatch metadata.
   - **Per-Dispatch Mode (`--per-dispatch`, Nsight Compute style)**: Transparently isolates batched dispatches with hardware timestamps + `MTLFence` synchronization for exact nanosecond GPU duration per kernel.
-- **Bubble-Correlated Python & Native CPU Call-Stack Sampling**:
-  - Automatically samples all Python threads (`--stack-hz 250`) on the exact same `CLOCK_UPTIME_RAW` clock and attributes every GPU idle bubble to the exact `file:line function()` starving the GPU.
-  - Optional `--native-stacks` captures C/C++/Rust/Swift commit-callsite backtraces after CPU-starved gaps.
+- **Compiler-Derived Kernel Occupancy & Register-Pressure Analysis (`v0.3.0`)**:
+  - Reads `MTLComputePipelineState.maxTotalThreadsPerThreadgroup` vs Apple's 1024-thread hardware limit and 32 KB threadgroup SRAM limit to estimate static occupancy (`Occ%`), classify register pressure (`Low` / `Mod` / `High` / `Severe`), identify occupancy limiters (`Registers`, `Threadgroup Mem`, `Small TG`), and automatically flag hot register-spilling kernels.
+- **Full Kernel Launch Configuration & `MTLHeap` Sub-Allocations (`v0.3.0`)**:
+  - Tracks bound buffers, textures, samplers, `MTLComputePipelineReflection` argument counts, `MTLHeap` sub-allocations (`heap.newBufferWithLength:`), and resolves `MTLDispatchThreadgroupsIndirectArguments` post-GPU completion for indirect dispatches.
+- **Continuous Native C/C++/Rust/Swift CPU Stack Sampling (`v0.3.0`)**:
+  - `--native-stacks --native-hz 100` runs a lock-free `SIGPROF` + `ITIMER_PROF` ring-buffer sampler on `CLOCK_UPTIME_RAW` (plus commit-callsite backtraces) and correlates native frames directly against GPU idle bubbles alongside Python stacks (`--stack-hz 250`).
+- **Xcode `xctrace` GPU Hardware Counter Import (`v0.3.0`)**:
+  - `msight attach-xctrace <trace_dir> <capture.trace>` (and `import-xctrace`) extracts Xcode Instruments GPU hardware counter, limiter, and bandwidth channels directly into msight's CLI summary and Web UI.
+- **Race-Free Host Sync Wait Capture (`v0.3.0`)**:
+  - Captures `waitUntilCompleted` / `waitUntilScheduled` host stalls cleanly via post-wait `sync` records so completion handlers firing before `waitUntilCompleted` returns never zero out wait durations.
 - **Live Metal VRAM Curve & Buffer Lifecycle (`alloc` + `free` + `currentAllocatedSize`)**:
   - Tracks exact peak Metal VRAM, live working-set curve, process RSS, and buffer allocation/deallocation churn.
 - **Unprivileged Apple Silicon Hardware GPU Telemetry (`IOAccelerator`)**:

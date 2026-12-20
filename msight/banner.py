@@ -24,7 +24,7 @@ def use_color(stream=None) -> bool:
         return False
 
 
-def render_banner(version: str = "0.2.0", color: bool | None = None, stream=None) -> str:
+def render_banner(version: str = "0.3.0", color: bool | None = None, stream=None) -> str:
     c = use_color(stream) if color is None else color
     art = [
         "███╗   ███╗███████╗██╗ ██████╗ ██╗  ██╗████████╗",
@@ -42,7 +42,7 @@ def render_banner(version: str = "0.2.0", color: bool | None = None, stream=None
     return "\n".join(art + [sub])
 
 
-def print_banner(version: str = "0.2.0", stream=None) -> None:
+def print_banner(version: str = "0.3.0", stream=None) -> None:
     s = stream or sys.stderr
     print(render_banner(version=version, stream=s), file=s)
     print("", file=s)

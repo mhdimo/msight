@@ -309,12 +309,19 @@ function renderBubbleStacks(p) {
   const ov = p.analysis.overview;
   const bh = p.analysis.bubble_hotspots || [];
   const ch = p.analysis.cpu_hotspots || [];
+  const nbh = p.analysis.native_bubble_hotspots || [];
+  const nch = p.analysis.native_cpu_hotspots || [];
   const nh = p.analysis.native_hotspots || [];
   const rows = bh.length ? bh : ch;
+  const natRows = nbh.length ? nbh : nch;
 
-  document.getElementById("stacks-meta").textContent = bh.length
-    ? `${ov.pystack_bubble_samples} Python stack samples captured INSIDE GPU idle bubbles (${ov.pystack_samples} total samples)`
-    : `${ov.pystack_samples} Python stack samples recorded (no samples landed inside idle bubbles)`;
+  const pyText = bh.length
+    ? `${ov.pystack_bubble_samples} Python idle samples (${ov.pystack_samples} total)`
+    : `${ov.pystack_samples} Python samples`;
+  const natText = ov.natstack_samples
+    ? ` · ${ov.natstack_bubble_samples || 0} Native SIGPROF idle samples (${ov.natstack_samples} total)`
+    : "";
+  document.getElementById("stacks-meta").textContent = pyText + natText;
 
   let html = "";
   if (rows.length) {
@@ -334,7 +341,7 @@ function renderBubbleStacks(p) {
               (h) => `
             <tr>
               <td style="font-family:var(--mono)">${esc(h.frame)}</td>
-              <td class="num" style="color:${h.self_pct >= 20 ? "#e06c6c" : "inherit"}">${h.self_pct.toFixed(1)}%</td>
+              <td class="num" style="color:${h.self_pct >= 20 ? "#ff453a" : "inherit"}">${h.self_pct.toFixed(1)}%</td>
               <td class="num">${h.incl_pct.toFixed(1)}%</td>
               <td class="num">${fmtInt(h.self_samples)}</td>
             </tr>`
@@ -342,13 +349,41 @@ function renderBubbleStacks(p) {
             .join("")}
         </tbody>
       </table>`;
-  } else {
-    html += `<div class="mono-dim" style="padding:12px">No Python stack samples in this trace (enable default stack sampling when recording Python engines).</div>`;
+  } else if (!natRows.length) {
+    html += `<div class="mono-dim" style="padding:12px">No Python or native stack samples in this trace (pass <code>--native-stacks</code> for C/C++/Rust/Swift engines or keep Python stack sampling enabled).</div>`;
+  }
+
+  if (natRows.length) {
+    html += `
+      <div class="sub-bar" style="border-top:1px solid rgba(255,255,255,0.08)">Continuous Native C/C++/Rust/ObjC CPU Stacks (${nbh.length ? "Inside GPU Idle Bubbles" : "All Samples"})</div>
+      <table class="ns-table">
+        <thead>
+          <tr>
+            <th>Native Symbol (image:symbol)</th>
+            <th class="num">Self (%)</th>
+            <th class="num">Inclusive (%)</th>
+            <th class="num">Samples</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${natRows
+            .map(
+              (h) => `
+            <tr>
+              <td style="font-family:var(--mono)">${esc(h.frame)}</td>
+              <td class="num" style="color:${h.self_pct >= 20 ? "#ff453a" : "inherit"}">${h.self_pct.toFixed(1)}%</td>
+              <td class="num">${h.incl_pct.toFixed(1)}%</td>
+              <td class="num">${fmtInt(h.self_samples)}</td>
+            </tr>`
+            )
+            .join("")}
+        </tbody>
+      </table>`;
   }
 
   if (nh.length) {
     html += `
-      <div class="sub-bar" style="border-top:1px solid #333">Native C/C++/Rust Commit Callsites After CPU-Starved Gaps</div>
+      <div class="sub-bar" style="border-top:1px solid rgba(255,255,255,0.08)">Native C/C++/Rust Commit Callsites After CPU-Starved Gaps</div>
       <table class="ns-table">
         <thead><tr><th>Native Symbol</th><th class="num">Share (%)</th><th class="num">Count</th></tr></thead>
         <tbody>
@@ -385,6 +420,10 @@ function renderKernelTable(p) {
       const bw = k.est_bw_gbs !== null && k.est_bw_gbs !== undefined ? k.est_bw_gbs.toFixed(1) : "—";
       const est = k.exact ? "" : "*";
       const col = catColor(k.category, k.color);
+      const occ = k.est_occupancy_pct !== undefined ? k.est_occupancy_pct.toFixed(0) : "100";
+      const reg = k.reg_pressure || "Low";
+      const regCol = reg === "Severe" ? "#ff453a" : reg === "High" ? "#ff9f0a" : reg === "Moderate" ? "#ffd60a" : "#30d158";
+      const occTip = `MaxTG: ${k.max_tg || 1024}/1024 · Reg: ${reg} (${k.reg_occupancy_pct ?? 100}%) · TGMem: ${k.tg_mem_bytes || 0} B · Limiter: ${k.occupancy_limiter || "Balanced"}${k.args_max ? ` · Args: ${k.args_max}` : ""}${k.texs_max ? ` · Tex: ${k.texs_max}` : ""}${k.indirect_calls ? ` · Indirect: ${k.indirect_calls}` : ""}`;
       return `
       <tr data-k="${esc(k.name)}" class="${sel}">
         <td title="${esc(k.name)}"><span class="kernel-name">${esc(k.name)}</span></td>
@@ -396,6 +435,7 @@ function renderKernelTable(p) {
         <td class="num">${k.p95_us.toFixed(1)}</td>
         <td class="num">${fmtInt(k.avg_threads)}</td>
         <td class="num">${k.simd_eff_pct.toFixed(0)}%</td>
+        <td class="num" title="${esc(occTip)}" style="color:${regCol}">${occ}% · ${esc(reg === "Moderate" ? "Mod" : reg)}</td>
         <td class="num">${bw}</td>
       </tr>`;
     })
@@ -652,12 +692,15 @@ function drawTimeline() {
     }
   }
 
-  // 6. CPU Stack Samples
+  // 6. CPU Stack Samples (Python + Native SIGPROF)
   const sLane = LANES[5];
   for (const sp of tl.stack_pts || []) {
     if (sp.t < vS || sp.t > vE) continue;
     const x = xOf(sp.t);
-    ctx.fillStyle = sp.in_bubble ? "#d45252" : "#5e97a8";
+    const isNat = sp.kind === "native";
+    ctx.fillStyle = sp.in_bubble
+      ? (isNat ? "#ff453a" : "#ff6961")
+      : (isNat ? "#bf5af2" : "#64d2ff");
     ctx.fillRect(x - 1.5, sLane.y + 6, 3, sLane.h - 12);
     STATE.hitBoxes.push({ x: x - 3, y: sLane.y + 4, w: 6, h: sLane.h - 8, kind: "pystack", data: sp });
   }
@@ -771,10 +814,18 @@ function formatItemSummary(hit) {
   if (!hit) return "";
   const d = hit.data;
   if (hit.kind === "enc") {
-    const geom = d.grid ? `\nGrid: [${d.grid.join("×")}]  Threadgroup: [${d.tg.join("×")}]  Threads: ${fmtInt(d.threads)}` : "";
+    const indTag = d.indirect ? " [INDIRECT]" : "";
+    const geom = d.grid ? `\nGrid: [${d.grid.join("×")}]${indTag}  Threadgroup: [${d.tg.join("×")}]  Threads: ${fmtInt(d.threads)}` : "";
     const mb = d.bytes ? `  Bound: ${(d.bytes / (1024 * 1024)).toFixed(2)} MB` : "";
+    const cfgParts = [];
+    if (d.max_tg) cfgParts.push(`MaxTG: ${d.max_tg}/1024`);
+    if (d.tg_mem) cfgParts.push(`TGMem: ${d.tg_mem} B`);
+    if (d.args) cfgParts.push(`Args: ${d.args}`);
+    if (d.texs) cfgParts.push(`Tex: ${d.texs}`);
+    if (d.samplers) cfgParts.push(`Samplers: ${d.samplers}`);
+    const cfg = cfgParts.length ? `\nConfig: ${cfgParts.join("  ·  ")}` : "";
     const extra = d.n_disp > 1 ? `\nBatched (${d.n_disp}): ${(d.kernels || []).slice(0, 6).join(", ")}` : "";
-    return `[${d.cat}] ${d.name}\nGPU Duration: ${fmtUs(d.dur_us)} (${d.exact ? "HW counter exact" : "pass"})  CB #${d.cb_id}${geom}${mb}${extra}`;
+    return `[${d.cat}] ${d.name}\nGPU Duration: ${fmtUs(d.dur_us)} (${d.exact ? "HW counter exact" : "pass"})  CB #${d.cb_id}${geom}${mb}${cfg}${extra}`;
   }
   if (hit.kind === "cb") {
     const dur = (d.gpu_e - d.gpu_s) * 1000;
@@ -786,13 +837,16 @@ function formatItemSummary(hit) {
     let stackStr = "";
     if (d.py_stacks && d.py_stacks.length) {
       stackStr = `\nPython stack during bubble:\n  > ${d.py_stacks[0].slice(0, 5).join("\n  < ")}`;
+    } else if (d.native_stacks && d.native_stacks.length) {
+      stackStr = `\nNative CPU stack during bubble (SIGPROF):\n  > ${d.native_stacks[0].slice(0, 5).join("\n  < ")}`;
     } else if (d.native_stack && d.native_stack.length) {
       stackStr = `\nNative commit callsite:\n  > ${d.native_stack.slice(0, 4).join("\n  < ")}`;
     }
     return `GPU IDLE BUBBLE [${d.cause === "cpu_starved" ? "CPU-STARVED" : "DRIVER/QUEUE GAP"}]\nDuration: ${fmtUs(d.dur_us)}  CPU Commit Delay: ${fmtUs(d.cpu_delay_us)}  CB #${d.prev_cb_id} -> #${d.next_cb_id}${stackStr}`;
   }
   if (hit.kind === "pystack") {
-    return `CPU Stack Sample @ ${fmtMs(d.t)} [${d.in_bubble ? "INSIDE GPU IDLE BUBBLE" : "GPU ACTIVE"}]\n  > ${(d.frames || []).slice(0, 7).join("\n  < ")}`;
+    const kindLbl = d.kind === "native" ? "Native SIGPROF" : "Python";
+    return `${kindLbl} Stack Sample @ ${fmtMs(d.t)} [${d.in_bubble ? "INSIDE GPU IDLE BUBBLE" : "GPU ACTIVE"}]\n  > ${(d.frames || []).slice(0, 7).join("\n  < ")}`;
   }
   if (hit.kind === "encode") {
     return `CPU Encode ${d.label}  Duration: ${fmtUs((d.commit - d.cpu_s) * 1000)}  Dispatches: ${d.disp_count}`;
@@ -1548,6 +1602,18 @@ function renderLLMView(p) {
       <div class="kv-row"><span>Step Segmentation</span><span class="kv-val">${esc(llm.step_source)} (${llm.step_count} steps)</span></div>
       <div class="kv-row"><span>Streamed Tokens Observed</span><span class="kv-val">${llm.spec_decode.tokens_observed || "n/a (use msight bench)"}</span></div>
     </div>`);
+
+  const hwc = p.analysis.hw_counters || [];
+  if (hwc.length) {
+    boxes.push(`
+      <div class="llm-box">
+        <h3>Xcode GPU Hardware Counters (xctrace)</h3>
+        ${hwc
+          .slice(0, 8)
+          .map((c) => `<div class="kv-row"><span>${esc(c.metric)}</span><span class="kv-val">avg ${c.avg.toFixed(2)} · peak ${c.max.toFixed(2)}</span></div>`)
+          .join("")}
+      </div>`);
+  }
 
   document.getElementById("llm-detail-grid").innerHTML = boxes.join("");
   drawITLChart(p);

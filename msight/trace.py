@@ -22,6 +22,8 @@ class TraceBundle:
     frees: list[dict[str, Any]] = field(default_factory=list)
     mem_samples: list[dict[str, Any]] = field(default_factory=list)
     pystacks: list[dict[str, Any]] = field(default_factory=list)
+    natstacks: list[dict[str, Any]] = field(default_factory=list)
+    hw_counters: list[dict[str, Any]] = field(default_factory=list)
     telemetry: list[dict[str, Any]] = field(default_factory=list)
     ranges: list[dict[str, Any]] = field(default_factory=list)
     marks: list[dict[str, Any]] = field(default_factory=list)
@@ -66,6 +68,7 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
     bundle_name = name or os.path.basename(os.path.normpath(path))
     bundle = TraceBundle(path=os.path.abspath(path), name=bundle_name)
     sym_tables: dict[int, dict[int, str]] = {}
+    sync_events: list[dict[str, Any]] = []
 
     for fp in files:
         with open(fp, "r", encoding="utf-8", errors="replace") as f:
@@ -85,6 +88,8 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
                     bundle.metas.append(rec)
                 elif t == "cb":
                     bundle.command_buffers.append(rec)
+                elif t == "sync":
+                    sync_events.append(rec)
                 elif t == "enc":
                     bundle.encoders.append(rec)
                 elif t == "alloc":
@@ -95,6 +100,10 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
                     bundle.mem_samples.append(rec)
                 elif t == "pystack":
                     bundle.pystacks.append(rec)
+                elif t == "natstack":
+                    bundle.natstacks.append(rec)
+                elif t == "hwcnt":
+                    bundle.hw_counters.append(rec)
                 elif t == "telem":
                     bundle.telemetry.append(rec)
                 elif t == "range":
@@ -103,6 +112,26 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
                     bundle.marks.append(rec)
                 elif t == "tok":
                     bundle.tokens.append(rec)
+
+    # Merge post-completion sync wait events onto their matching command buffers
+    if sync_events:
+        cb_lookup = {(int(c.get("pid", 0)), int(c.get("id", 0))): c for c in bundle.command_buffers}
+        for sy in sync_events:
+            cb = cb_lookup.get((int(sy.get("pid", 0)), int(sy.get("cb_id", 0))))
+            if not cb:
+                continue
+            ws = int(sy.get("wait_start_ns", 0))
+            we = int(sy.get("wait_end_ns", 0))
+            if we <= ws:
+                continue
+            kind = sy.get("wait_kind") or "completed"
+            prev_ws = int(cb.get("wait_start_ns", 0))
+            prev_we = int(cb.get("wait_end_ns", 0))
+            prev_kind = cb.get("wait_kind")
+            if prev_we <= prev_ws or (kind == "completed" and prev_kind != "completed") or (we - ws) > (prev_we - prev_ws):
+                cb["wait_start_ns"] = ws
+                cb["wait_end_ns"] = we
+                cb["wait_kind"] = kind
 
     # Resolve interned integer kernel symbol IDs back to strings (backward compatible with string "k")
     if sym_tables:
@@ -127,6 +156,8 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
     bundle.frees.sort(key=lambda f: f.get("ts_ns", 0))
     bundle.mem_samples.sort(key=lambda m: m.get("ts_ns", 0))
     bundle.pystacks.sort(key=lambda s: s.get("ts_ns", 0))
+    bundle.natstacks.sort(key=lambda s: s.get("ts_ns", 0))
+    bundle.hw_counters.sort(key=lambda c: c.get("ts_ns", 0))
     bundle.telemetry.sort(key=lambda tm: tm.get("ts_ns", 0))
     bundle.ranges.sort(key=lambda r: r.get("start_ns", 0))
     bundle.marks.sort(key=lambda m: m.get("ts_ns", 0))
@@ -384,8 +415,12 @@ def export_perfetto(bundle: TraceBundle, out_path: str) -> None:
         json.dump({"traceEvents": events, "displayTimeUnit": "ms"}, f)
 
 
-def import_xctrace(trace_bundle_path: str, out_dir: str, tag: str | None = None) -> str:
-    """Import an Xcode Instruments Metal System Trace (.trace) into msight JSONL format."""
+def import_xctrace(trace_bundle_path: str, out_dir: str, tag: str | None = None, counters_only: bool = False) -> str:
+    """Import an Xcode Instruments Metal System Trace / GPU Counters (.trace) into msight JSONL format.
+
+    Extracts both GPU interval timelines and Apple Silicon GPU hardware counter channels
+    (Shader Core Utilization, ALU/Memory Limiters, Bandwidth) whenever present in the .trace bundle.
+    """
     os.makedirs(out_dir, exist_ok=True)
 
     toc_proc = subprocess.run(
@@ -396,14 +431,19 @@ def import_xctrace(trace_bundle_path: str, out_dir: str, tag: str | None = None)
     )
     toc_root = ET.fromstring(toc_proc.stdout)
     schemas: list[str] = []
+    counter_schemas: list[str] = []
     for table in toc_root.iter("table"):
         schema = table.attrib.get("schema", "")
-        if "metal" in schema.lower() or "gpu" in schema.lower():
+        sl = schema.lower()
+        if "metal" in sl or "gpu" in sl:
             schemas.append(schema)
+            if any(tok in sl for tok in ("counter", "stat", "bandwidth", "util", "limiter", "shader", "sample")):
+                counter_schemas.append(schema)
 
-    out_jsonl = os.path.join(out_dir, "xctrace_import.jsonl")
-    records: list[dict[str, Any]] = [
-        {
+    out_jsonl = os.path.join(out_dir, "xctrace_counters.jsonl" if counters_only else "xctrace_import.jsonl")
+    records: list[dict[str, Any]] = []
+    if not counters_only:
+        records.append({
             "t": "meta",
             "pid": 0,
             "ppid": 0,
@@ -415,15 +455,9 @@ def import_xctrace(trace_bundle_path: str, out_dir: str, tag: str | None = None)
             "tag": tag or os.path.basename(trace_bundle_path),
             "cmdline": f"xctrace import {trace_bundle_path}",
             "xctrace_schemas": schemas,
-        }
-    ]
+        })
 
-    target_schemas = [s for s in schemas if "gpu" in s and "interval" in s]
-    if not target_schemas:
-        target_schemas = schemas[:2]
-
-    cb_id = 1
-    for schema in target_schemas:
+    def _export_schema(schema: str) -> ET.Element | None:
         xpath = f'/trace-toc/run[@number="1"]/data/table[@schema="{schema}"]'
         exp = subprocess.run(
             ["xcrun", "xctrace", "export", "--input", trace_bundle_path, "--xpath", xpath],
@@ -431,92 +465,146 @@ def import_xctrace(trace_bundle_path: str, out_dir: str, tag: str | None = None)
             text=True,
         )
         if exp.returncode != 0 or not exp.stdout.strip():
-            continue
+            return None
         try:
-            root = ET.fromstring(exp.stdout)
+            return ET.fromstring(exp.stdout)
         except ET.ParseError:
-            continue
+            return None
 
-        id_map: dict[str, ET.Element] = {}
+    def _build_id_map(root: ET.Element) -> dict[str, ET.Element]:
+        m: dict[str, ET.Element] = {}
         for elem in root.iter():
             eid = elem.attrib.get("id")
             if eid:
-                id_map[eid] = elem
+                m[eid] = elem
+        return m
 
-        def resolve(el: ET.Element) -> ET.Element:
+    # 1. GPU Interval tables (when importing full trace)
+    if not counters_only:
+        target_schemas = [s for s in schemas if "gpu" in s.lower() and "interval" in s.lower()]
+        if not target_schemas:
+            target_schemas = [s for s in schemas if s not in counter_schemas][:2]
+        cb_id = 1
+        for schema in target_schemas:
+            root = _export_schema(schema)
+            if root is None:
+                continue
+            id_map = _build_id_map(root)
+
+            def resolve(el: ET.Element) -> ET.Element:
+                ref = el.attrib.get("ref")
+                return id_map.get(ref, el) if ref else el
+
+            for row in root.iter("row"):
+                start_ns = 0
+                dur_ns = 0
+                label = schema
+                pid = 0
+                for child in row:
+                    r = resolve(child)
+                    ctag = child.tag.lower()
+                    text = (r.text or "").strip()
+                    fmt = r.attrib.get("fmt", "")
+                    if "start" in ctag and text.isdigit():
+                        start_ns = int(text)
+                    elif "duration" in ctag and text.isdigit():
+                        dur_ns = int(text)
+                    elif "process" in ctag and fmt:
+                        label = fmt
+                    elif "label" in ctag or "name" in ctag or "shader" in ctag or "encoder" in ctag:
+                        if fmt or text:
+                            label = fmt or text
+                if dur_ns > 0:
+                    records.append({
+                        "t": "cb",
+                        "pid": pid,
+                        "tid": 0,
+                        "id": cb_id,
+                        "qid": 1,
+                        "label": label,
+                        "created_ns": start_ns,
+                        "commit_ns": start_ns,
+                        "wait_start_ns": 0,
+                        "wait_end_ns": 0,
+                        "wait_kind": None,
+                        "kernel_start_ns": start_ns,
+                        "kernel_end_ns": start_ns + dur_ns,
+                        "gpu_start_ns": start_ns,
+                        "gpu_end_ns": start_ns + dur_ns,
+                        "status": 4,
+                        "enc_count": 1,
+                        "disp_count": 1,
+                    })
+                    records.append({
+                        "t": "enc",
+                        "pid": pid,
+                        "cb_id": cb_id,
+                        "enc_id": cb_id,
+                        "kind": "compute",
+                        "label": label,
+                        "dispatch_type": 0,
+                        "split": False,
+                        "cpu_start_ns": start_ns,
+                        "cpu_end_ns": start_ns,
+                        "gpu_start_ns": start_ns,
+                        "gpu_end_ns": start_ns + dur_ns,
+                        "dispatches": [
+                            {
+                                "k": label,
+                                "grid": [0, 0, 0],
+                                "tg": [0, 0, 0],
+                                "threads": 0,
+                                "simd": 32,
+                                "max_tg": 1024,
+                                "tg_mem": 0,
+                                "bufs": 0,
+                                "bytes": 0,
+                                "by_threads": False,
+                                "indirect": False,
+                            }
+                        ],
+                    })
+                    cb_id += 1
+
+    # 2. Apple Silicon GPU Hardware Counter / Limiter / Bandwidth tables
+    for schema in counter_schemas[:6]:
+        root = _export_schema(schema)
+        if root is None:
+            continue
+        id_map = _build_id_map(root)
+
+        def resolve_c(el: ET.Element) -> ET.Element:
             ref = el.attrib.get("ref")
             return id_map.get(ref, el) if ref else el
 
+        # Capture column mnemonics from schema header if present
+        col_names: list[str] = []
+        for col in root.findall(".//schema/col"):
+            m = col.findtext("mnemonic") or col.findtext("name") or ""
+            col_names.append(m)
+
         for row in root.iter("row"):
-            start_ns = 0
-            dur_ns = 0
-            label = schema
-            pid = 0
-            for child in row:
-                r = resolve(child)
-                ctag = child.tag.lower()
+            ts_ns = 0
+            metrics: dict[str, float] = {}
+            for idx, child in enumerate(row):
+                r = resolve_c(child)
+                cname = col_names[idx] if idx < len(col_names) and col_names[idx] else child.tag
                 text = (r.text or "").strip()
-                fmt = r.attrib.get("fmt", "")
-                if "start" in ctag and text.isdigit():
-                    start_ns = int(text)
-                elif "duration" in ctag and text.isdigit():
-                    dur_ns = int(text)
-                elif "process" in ctag and fmt:
-                    label = fmt
-                elif "label" in ctag or "name" in ctag or "shader" in ctag or "encoder" in ctag:
-                    if fmt or text:
-                        label = fmt or text
-            if dur_ns > 0:
+                if ("time" in cname.lower() or "start" in cname.lower()) and text.isdigit() and ts_ns == 0:
+                    ts_ns = int(text)
+                    continue
+                try:
+                    val = float(text)
+                    metrics[cname] = val
+                except ValueError:
+                    pass
+            if metrics:
                 records.append({
-                    "t": "cb",
-                    "pid": pid,
-                    "tid": 0,
-                    "id": cb_id,
-                    "qid": 1,
-                    "label": label,
-                    "created_ns": start_ns,
-                    "commit_ns": start_ns,
-                    "wait_start_ns": 0,
-                    "wait_end_ns": 0,
-                    "wait_kind": None,
-                    "kernel_start_ns": start_ns,
-                    "kernel_end_ns": start_ns + dur_ns,
-                    "gpu_start_ns": start_ns,
-                    "gpu_end_ns": start_ns + dur_ns,
-                    "status": 4,
-                    "enc_count": 1,
-                    "disp_count": 1,
+                    "t": "hwcnt",
+                    "ts_ns": ts_ns,
+                    "schema": schema,
+                    "metrics": metrics,
                 })
-                records.append({
-                    "t": "enc",
-                    "pid": pid,
-                    "cb_id": cb_id,
-                    "enc_id": cb_id,
-                    "kind": "compute",
-                    "label": label,
-                    "dispatch_type": 0,
-                    "split": False,
-                    "cpu_start_ns": start_ns,
-                    "cpu_end_ns": start_ns,
-                    "gpu_start_ns": start_ns,
-                    "gpu_end_ns": start_ns + dur_ns,
-                    "dispatches": [
-                        {
-                            "k": label,
-                            "grid": [0, 0, 0],
-                            "tg": [0, 0, 0],
-                            "threads": 0,
-                            "simd": 32,
-                            "max_tg": 1024,
-                            "tg_mem": 0,
-                            "bufs": 0,
-                            "bytes": 0,
-                            "by_threads": False,
-                            "indirect": False,
-                        }
-                    ],
-                })
-                cb_id += 1
 
     with open(out_jsonl, "w", encoding="utf-8") as f:
         for r in records:

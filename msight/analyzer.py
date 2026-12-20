@@ -258,6 +258,7 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
                     else 0.0
                 ),
                 "py_stacks": [],
+                "native_stacks": [],
             })
 
     # Correlate Python & Native CPU call-stack samples against GPU idle bubbles!
@@ -294,6 +295,37 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
         elif _ts_in_intervals(ts, active_starts, merged_gpu) >= 0:
             active_stack_samples += 1
 
+    # Continuous native C/C++/Rust/Swift CPU stack samples (SIGPROF) correlated against GPU idle bubbles
+    nat_bubble_leaf_counts: Counter[str] = Counter()
+    nat_bubble_incl_counts: Counter[str] = Counter()
+    nat_all_leaf_counts: Counter[str] = Counter()
+    nat_all_incl_counts: Counter[str] = Counter()
+    nat_bubble_samples = 0
+    nat_active_samples = 0
+    nat_total_samples = 0
+
+    for s in bundle.natstacks:
+        ts = int(s.get("ts_ns", 0))
+        frames = s.get("frames") or []
+        if not frames or ts <= 0:
+            continue
+        nat_total_samples += 1
+        leaf = frames[0]
+        nat_all_leaf_counts[leaf] += 1
+        for f in set(frames):
+            nat_all_incl_counts[f] += 1
+
+        b_idx = _ts_in_intervals(ts, idle_starts, idle_intervals_ns)
+        if b_idx >= 0:
+            nat_bubble_samples += 1
+            nat_bubble_leaf_counts[leaf] += 1
+            for f in set(frames):
+                nat_bubble_incl_counts[f] += 1
+            if len(bubbles_raw[b_idx]["native_stacks"]) < 8:
+                bubbles_raw[b_idx]["native_stacks"].append(frames[:8])
+        elif _ts_in_intervals(ts, active_starts, merged_gpu) >= 0:
+            nat_active_samples += 1
+
     # Also include native commit-callsite stacks captured after CPU-starved gaps
     native_bubble_counts: Counter[str] = Counter()
     for b in bubbles_raw:
@@ -317,6 +349,8 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
 
     bubble_hotspots = _format_hotspots(bubble_leaf_counts, bubble_incl_counts, bubble_stack_samples, limit=20)
     cpu_hotspots = _format_hotspots(all_leaf_counts, all_incl_counts, total_stack_samples, limit=20)
+    native_bubble_hotspots = _format_hotspots(nat_bubble_leaf_counts, nat_bubble_incl_counts, nat_bubble_samples, limit=20)
+    native_cpu_hotspots = _format_hotspots(nat_all_leaf_counts, nat_all_incl_counts, nat_total_samples, limit=20)
     native_hotspots = [
         {"frame": fn, "count": cnt, "pct": 100.0 * cnt / max(1, sum(native_bubble_counts.values()))}
         for fn, cnt in native_bubble_counts.most_common(15)
@@ -335,6 +369,7 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
             "next_cb_id": b["next_cb_id"],
             "prev_wait_us": b["prev_wait_us"],
             "py_stacks": b["py_stacks"][:4],
+            "native_stacks": b["native_stacks"][:4],
             "native_stack": b["next_native_stack"],
         })
     bubble_durs = sorted(b["dur_us"] for b in bubbles)
@@ -429,6 +464,10 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
             max_tg = max(1, int(d.get("max_tg", 1024)))
             bound_bytes = int(d.get("bytes", 0))
             tg_mem = int(d.get("tg_mem", 0))
+            texs = int(d.get("texs", 0))
+            samplers = int(d.get("samplers", 0))
+            arg_cnt = int(d.get("args", 0))
+            is_indirect = bool(d.get("indirect", False))
 
             if threads > 0 and threads < simd:
                 tiny_thread_dispatches += 1
@@ -454,6 +493,10 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
                     "simd_eff_sum": 0.0,
                     "bound_bytes_sum": 0,
                     "tg_mem_max": 0,
+                    "texs_max": 0,
+                    "samplers_max": 0,
+                    "args_max": 0,
+                    "indirect_calls": 0,
                     "simd_width": simd,
                     "max_tg": max_tg,
                     "sample_grid": d.get("grid"),
@@ -472,6 +515,16 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
             ks["bound_bytes_sum"] += bound_bytes
             if tg_mem > ks["tg_mem_max"]:
                 ks["tg_mem_max"] = tg_mem
+            if texs > ks["texs_max"]:
+                ks["texs_max"] = texs
+            if samplers > ks["samplers_max"]:
+                ks["samplers_max"] = samplers
+            if arg_cnt > ks["args_max"]:
+                ks["args_max"] = arg_cnt
+            if is_indirect:
+                ks["indirect_calls"] += 1
+            if 0 < max_tg < ks["max_tg"]:
+                ks["max_tg"] = max_tg
 
             cs = cat_stats[cat]
             cs["gpu_us"] += per_disp_us
@@ -510,6 +563,39 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
         else:
             bound_type = "Memory / Overhead"
 
+        avg_tg_size = ks["tg_size_sum"] / calls if calls else 0.0
+        max_tg_val = max(1, int(ks["max_tg"]))
+        reg_occupancy_pct = min(100.0, 100.0 * max_tg_val / 1024.0)
+        if max_tg_val >= 1024:
+            reg_pressure = "Low"
+        elif max_tg_val >= 640:
+            reg_pressure = "Moderate"
+        elif max_tg_val >= 384:
+            reg_pressure = "High"
+        else:
+            reg_pressure = "Severe"
+
+        tg_mem_val = int(ks["tg_mem_max"])
+        if tg_mem_val <= 8192:
+            tg_mem_occupancy_pct = 100.0
+        elif tg_mem_val <= 12288:
+            tg_mem_occupancy_pct = 75.0
+        elif tg_mem_val <= 16384:
+            tg_mem_occupancy_pct = 50.0
+        else:
+            tg_mem_occupancy_pct = 25.0
+
+        est_occupancy_pct = min(reg_occupancy_pct, tg_mem_occupancy_pct)
+        launch_tg_fill_pct = min(100.0, 100.0 * avg_tg_size / max_tg_val)
+        if reg_occupancy_pct < 100.0 and reg_occupancy_pct <= tg_mem_occupancy_pct:
+            occupancy_limiter = "Registers"
+        elif tg_mem_occupancy_pct < 100.0:
+            occupancy_limiter = "Threadgroup Mem"
+        elif 0 < avg_tg_size < 64:
+            occupancy_limiter = "Small TG"
+        else:
+            occupancy_limiter = "Balanced"
+
         kernels_out.append({
             "name": ks["name"],
             "category": ks["category"],
@@ -524,13 +610,24 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
             "p95_us": _percentile(durs, 95),
             "max_us": durs[-1] if durs else 0.0,
             "avg_threads": ks["total_threads_sum"] / calls if calls else 0.0,
-            "avg_tg_size": ks["tg_size_sum"] / calls if calls else 0.0,
+            "avg_tg_size": avg_tg_size,
+            "max_tg": max_tg_val,
+            "reg_occupancy_pct": round(reg_occupancy_pct, 1),
+            "tg_mem_occupancy_pct": round(tg_mem_occupancy_pct, 1),
+            "est_occupancy_pct": round(est_occupancy_pct, 1),
+            "launch_tg_fill_pct": round(launch_tg_fill_pct, 1),
+            "reg_pressure": reg_pressure,
+            "occupancy_limiter": occupancy_limiter,
             "simd_eff_pct": 100.0 * ks["simd_eff_sum"] / calls if calls else 0.0,
             "avg_bound_mb": avg_bytes / (1024 * 1024),
             "est_bw_gbs": est_bw_gbs,
             "bw_eff_pct": bw_eff_pct,
             "bound_type": bound_type,
-            "tg_mem_bytes": ks["tg_mem_max"],
+            "tg_mem_bytes": tg_mem_val,
+            "texs_max": ks["texs_max"],
+            "samplers_max": ks["samplers_max"],
+            "args_max": ks["args_max"],
+            "indirect_calls": ks["indirect_calls"],
             "sample_grid": ks["sample_grid"],
             "sample_tg": ks["sample_tg"],
         })
@@ -584,6 +681,43 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
     hw_dev_util_peak = max(dev_utils) if dev_utils else None
     hw_ren_util_avg = (sum(ren_utils) / len(ren_utils)) if ren_utils else None
     hw_sys_vram_peak_mb = (max(sys_vram_vals) / (1024 * 1024)) if sys_vram_vals else None
+
+    # Imported Xcode xctrace GPU hardware counter summary (Shader/ALU/Limiter/Bandwidth)
+    hw_cnt_acc: dict[tuple[str, str], list[float]] = defaultdict(list)
+    for rec in bundle.hw_counters:
+        schema = str(rec.get("schema") or "xctrace")
+        metrics_map = rec.get("metrics") or {}
+        for mname, val in metrics_map.items():
+            try:
+                fval = float(val)
+                if math.isfinite(fval):
+                    hw_cnt_acc[(schema, str(mname))].append(fval)
+            except (TypeError, ValueError):
+                pass
+
+    hw_counter_summary: list[dict[str, Any]] = []
+    for (schema, mname), vals in hw_cnt_acc.items():
+        if not vals:
+            continue
+        hw_counter_summary.append({
+            "schema": schema,
+            "metric": mname,
+            "samples": len(vals),
+            "avg": round(sum(vals) / len(vals), 3),
+            "min": round(min(vals), 3),
+            "max": round(max(vals), 3),
+        })
+
+    def _hw_priority(row: dict[str, Any]) -> tuple[int, str]:
+        ml = row["metric"].lower()
+        for rank, key in enumerate(("util", "limiter", "bandwidth", "bw", "occupancy", "alu", "shader", "cache")):
+            if key in ml:
+                return (rank, row["metric"])
+        return (99, row["metric"])
+
+    hw_counter_summary.sort(key=_hw_priority)
+
+    heap_suballoc_count = sum(1 for a in bundle.allocs if a.get("kind") == "heap_buf")
 
     alloc_by_mode: dict[str, dict[str, int]] = defaultdict(lambda: {"count": 0, "bytes": 0})
     for a in bundle.allocs:
@@ -658,10 +792,17 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
         "pystack_samples": total_stack_samples,
         "pystack_bubble_samples": bubble_stack_samples,
         "pystack_active_samples": active_stack_samples,
+        "natstack_samples": nat_total_samples,
+        "natstack_bubble_samples": nat_bubble_samples,
+        "natstack_active_samples": nat_active_samples,
+        "heap_suballoc_count": heap_suballoc_count,
+        "hw_counter_samples": len(bundle.hw_counters),
         "process_count": len({int(m.get("pid", 0)) for m in bundle.metas} or {0}),
     }
 
-    diagnostics = _generate_diagnostics(overview, categories_out, kernels_out, bubbles, bubble_hotspots)
+    diagnostics = _generate_diagnostics(
+        overview, categories_out, kernels_out, bubbles, bubble_hotspots, native_bubble_hotspots
+    )
     llm_analysis = _analyze_llm_inference(
         bundle=bundle,
         overview=overview,
@@ -679,7 +820,10 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
         "top_bubbles": bubbles[:50],
         "bubble_hotspots": bubble_hotspots,
         "cpu_hotspots": cpu_hotspots,
+        "native_bubble_hotspots": native_bubble_hotspots,
+        "native_cpu_hotspots": native_cpu_hotspots,
         "native_hotspots": native_hotspots,
+        "hw_counters": hw_counter_summary,
         "diagnostics": diagnostics,
         "llm": llm_analysis,
     }
@@ -962,6 +1106,7 @@ def _generate_diagnostics(
     kernels: list[dict[str, Any]],
     bubbles: list[dict[str, Any]],
     bubble_hotspots: list[dict[str, Any]],
+    native_bubble_hotspots: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
 
@@ -987,6 +1132,12 @@ def _generate_diagnostics(
             top_fn = bubble_hotspots[0]
             culprit_hint = (
                 f" Top CPU stack sampled inside idle bubbles: `{top_fn['frame']}` "
+                f"({top_fn['self_pct']:.1f}% self / {top_fn['incl_pct']:.1f}% inclusive of idle samples)."
+            )
+        elif native_bubble_hotspots:
+            top_fn = native_bubble_hotspots[0]
+            culprit_hint = (
+                f" Top native CPU frame sampled inside idle bubbles: `{top_fn['frame']}` "
                 f"({top_fn['self_pct']:.1f}% self / {top_fn['incl_pct']:.1f}% inclusive of idle samples)."
             )
         findings.append({
@@ -1018,6 +1169,35 @@ def _generate_diagnostics(
             "title": "Bubble-Correlated Python Call Stacks Identified",
             "metric": f"{ov['pystack_bubble_samples']} idle-gap samples",
             "detail": f"Exact Python frames running while GPU sat idle: {top3}.",
+        })
+
+    if native_bubble_hotspots and ov.get("natstack_bubble_samples", 0) >= 3:
+        top3 = ", ".join(f"{h['frame']} ({h['self_pct']:.0f}%)" for h in native_bubble_hotspots[:3])
+        findings.append({
+            "severity": "info",
+            "code": "NATIVE_BUBBLE_STACK_CULPRIT",
+            "title": "Bubble-Correlated Native CPU Stacks Identified",
+            "metric": f"{ov['natstack_bubble_samples']} SIGPROF idle samples",
+            "detail": f"Top native C/C++/Rust/ObjC frames active while GPU sat idle: {top3}.",
+        })
+
+    high_reg_kernels = [
+        k for k in kernels
+        if k.get("pct_gpu", 0.0) >= 10.0 and int(k.get("max_tg", 1024)) <= 512
+    ]
+    if high_reg_kernels:
+        worst = high_reg_kernels[0]
+        sev = "critical" if int(worst["max_tg"]) <= 256 else "warning"
+        findings.append({
+            "severity": sev,
+            "code": "HIGH_REGISTER_PRESSURE",
+            "title": f"High Register Pressure Caps Occupancy on `{worst['name']}`",
+            "metric": f"max_tg={worst['max_tg']}/1024 ({worst['reg_occupancy_pct']:.0f}% occ, {worst['pct_gpu']:.1f}% GPU)",
+            "detail": (
+                f"Metal compiler capped `{worst['name']}` to {worst['max_tg']} threads/threadgroup "
+                f"({worst['reg_pressure']} register pressure, static occupancy ceiling {worst['reg_occupancy_pct']:.0f}%). "
+                "Reducing live accumulators, unroll factors, or per-thread register tiles can increase SIMDgroup residency and hide DRAM latency."
+            ),
         })
 
     if ov["sync_wait_count"] > 0 and ov["sync_wait_total_ms"] > 0.2 * max(1e-6, ov["gpu_span_ms"]):
@@ -1302,6 +1482,12 @@ def build_ui_payload(bundle: TraceBundle, analysis: dict[str, Any], max_timeline
         kind = enc.get("kind", "compute")
         dispatches = enc.get("dispatches") or []
         blits = enc.get("blits") or []
+        max_tg_d = None
+        tg_mem_d = 0
+        texs_d = 0
+        samplers_d = 0
+        args_d = 0
+        indirect_d = False
         if kind == "blit":
             cat = "Blit / DMA"
             b_bytes = sum(int(b.get("bytes", 0)) for b in blits)
@@ -1318,6 +1504,12 @@ def build_ui_payload(bundle: TraceBundle, analysis: dict[str, Any], max_timeline
             tg = d.get("tg")
             threads = d.get("threads", 0)
             bound_bytes = d.get("bytes", 0)
+            max_tg_d = d.get("max_tg")
+            tg_mem_d = int(d.get("tg_mem", 0))
+            texs_d = int(d.get("texs", 0))
+            samplers_d = int(d.get("samplers", 0))
+            args_d = int(d.get("args", 0))
+            indirect_d = bool(d.get("indirect", False))
             disp_list = [name]
         elif len(dispatches) > 1:
             cat_counts: dict[str, int] = defaultdict(int)
@@ -1354,6 +1546,12 @@ def build_ui_payload(bundle: TraceBundle, analysis: dict[str, Any], max_timeline
             "tg": tg,
             "threads": threads,
             "bytes": bound_bytes,
+            "max_tg": max_tg_d,
+            "tg_mem": tg_mem_d,
+            "texs": texs_d,
+            "samplers": samplers_d,
+            "args": args_d,
+            "indirect": indirect_d,
             "kernels": disp_list,
         })
 
@@ -1397,10 +1595,29 @@ def build_ui_payload(bundle: TraceBundle, analysis: dict[str, Any], max_timeline
         stack_pts.append({
             "t": ms(ts),
             "pid": s.get("pid", 0),
+            "kind": "python",
             "in_bubble": bool(in_gpu_window and not in_active),
             "leaf": frames[0],
             "frames": frames[:10],
         })
+
+    step_nat = max(1, len(bundle.natstacks) // 4000)
+    for s in bundle.natstacks[::step_nat]:
+        ts = int(s.get("ts_ns", 0))
+        frames = s.get("frames") or []
+        if ts < t0 or ts > t_end or not frames:
+            continue
+        in_gpu_window = gpu_s0 <= ts <= gpu_e0
+        in_active = _ts_in_intervals(ts, active_starts, merged_gpu) >= 0
+        stack_pts.append({
+            "t": ms(ts),
+            "pid": s.get("pid", 0),
+            "kind": "native",
+            "in_bubble": bool(in_gpu_window and not in_active),
+            "leaf": frames[0],
+            "frames": frames[:10],
+        })
+    stack_pts.sort(key=lambda x: x["t"])
 
     # Live Metal VRAM time series (merge alloc, free, mem, cb dev_alloc_bytes points)
     vram_raw: list[tuple[int, float]] = []
@@ -1490,6 +1707,7 @@ def build_ui_payload(bundle: TraceBundle, analysis: dict[str, Any], max_timeline
             "mb": round(mb, 4),
             "mode": mode,
             "kind": kind,
+            "heap_backed": kind == "heap_buf",
             "cat": mcat,
             "label": label,
             "preexisting": preexisting,
@@ -1513,6 +1731,16 @@ def build_ui_payload(bundle: TraceBundle, analysis: dict[str, Any], max_timeline
     else:
         memory_blocks = raw_blocks
 
+    step_hwc = max(1, len(bundle.hw_counters) // 500)
+    hw_counter_series = [
+        {
+            "t": ms(int(r.get("ts_ns", t0))) if int(r.get("ts_ns", 0)) >= t0 else 0.0,
+            "schema": r.get("schema", "xctrace"),
+            "metrics": r.get("metrics") or {},
+        }
+        for r in bundle.hw_counters[::step_hwc]
+    ]
+
     return {
         "analysis": analysis,
         "timeline": {
@@ -1525,6 +1753,7 @@ def build_ui_payload(bundle: TraceBundle, analysis: dict[str, Any], max_timeline
             "stack_pts": stack_pts,
             "vram_series": vram_series,
             "telem_series": telem_series,
+            "hw_counter_series": hw_counter_series,
             "memory_blocks": memory_blocks,
             "truncated": len(bundle.command_buffers) > max_timeline_items or len(bundle.encoders) > max_timeline_items,
         },
