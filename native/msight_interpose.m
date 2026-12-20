@@ -110,6 +110,7 @@ static atomic_bool g_per_dispatch = false;
 static atomic_bool g_track_buffers = true;
 static atomic_bool g_native_stacks = false;
 static atomic_bool g_shutdown = false;
+static atomic_bool g_in_forked_child = false;
 
 static _Thread_local int tl_internal_depth = 0;
 
@@ -2985,18 +2986,14 @@ static void after_fork_parent(void) {
 }
 
 static void after_fork_child(void) {
-    /* Keep ITIMER_PROF disarmed & do NOT spawn threads in child (child may immediately execve!).
-     * If a forked child later runs Metal while capturing, is_capturing() starts the sampler lazily. */
+    /* Pure async-signal-safe C only — NO Obj-C / ARC calls allowed in a forked child before exec! */
     arm_prof_timer(false);
     g_trace_fp = NULL;
-    g_active_sample_buf = nil;
-    g_active_sample_cursor = 0;
-    g_sym_table = nil;
-    g_src_emitted = nil;
-    atomic_store(&g_next_sym_id, 1);
-    atomic_store(&g_inflight_cbs, 0);
-    atomic_store(&g_resident_dumped, false);
-    atomic_store(&g_nat_sampler_running, false);
+    atomic_store_explicit(&g_in_forked_child, true, memory_order_relaxed);
+    atomic_store_explicit(&g_next_sym_id, 1, memory_order_relaxed);
+    atomic_store_explicit(&g_inflight_cbs, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_resident_dumped, false, memory_order_relaxed);
+    atomic_store_explicit(&g_nat_sampler_running, false, memory_order_relaxed);
 }
 
 static void write_metadata_header(id<MTLDevice> dev) {
@@ -3176,7 +3173,7 @@ static void msight_fini(void) {
     stop_native_stack_sampler();
 
     int64_t driftNs = 0;
-    if (g_primary_device) {
+    if (g_primary_device && !atomic_load_explicit(&g_in_forked_child, memory_order_relaxed)) {
         MTLTimestamp cpu2 = 0, gpu2 = 0;
         [g_primary_device sampleTimestamps:&cpu2 gpuTimestamp:&gpu2];
         if (cpu2 > 0 && gpu2 > 0) {
