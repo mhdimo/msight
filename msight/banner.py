@@ -24,7 +24,7 @@ def use_color(stream=None) -> bool:
         return False
 
 
-def render_banner(version: str = "0.5.0", color: bool | None = None, stream=None) -> str:
+def render_banner(version: str = "0.6.0", color: bool | None = None, stream=None) -> str:
     c = use_color(stream) if color is None else color
     art = [
         "███╗   ███╗███████╗██╗ ██████╗ ██╗  ██╗████████╗",
@@ -34,7 +34,7 @@ def render_banner(version: str = "0.5.0", color: bool | None = None, stream=None
         "██║ ╚═╝ ██║███████║██║╚██████╔╝██║  ██║   ██║   ",
         "╚═╝     ╚═╝╚══════╝╚═╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝   ",
     ]
-    sub = f"Metal GPU Profiler for Apple Silicon  ·  v{version}"
+    sub = f"GPU Systems & Inference Profiler for Apple Silicon  ·  v{version}"
     if c:
         lines = [f"{_BOLD}{_WHITE}{line}{_RESET}" for line in art]
         lines.append(f"{_DIM}{sub}{_RESET}")
@@ -42,7 +42,7 @@ def render_banner(version: str = "0.5.0", color: bool | None = None, stream=None
     return "\n".join(art + [sub])
 
 
-def print_banner(version: str = "0.5.0", stream=None) -> None:
+def print_banner(version: str = "0.6.0", stream=None) -> None:
     s = stream or sys.stderr
     print(render_banner(version=version, stream=s), file=s)
     print("", file=s)

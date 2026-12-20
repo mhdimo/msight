@@ -8,6 +8,8 @@ import re
 from collections import Counter, defaultdict
 from typing import Any
 
+from .inference import analyze_structured_inference, detect_regressions
+from .shader_static import analyze_msl_source as _analyze_msl_source
 from .trace import TraceBundle
 
 CATEGORY_COLORS: dict[str, str] = {
@@ -179,6 +181,18 @@ def _ts_in_intervals(ts: int, starts: list[int], intervals: list[tuple[int, int]
     return -1
 
 
+VALID_PROVENANCES: frozenset[str] = frozenset({
+    "hardware",
+    "measured",
+    "compiler",
+    "apple_tooling",
+    "software_derived",
+    "static_analysis",
+    "estimated",
+    "unsupported",
+})
+
+
 def _metric(
     value: Any,
     unit: str,
@@ -186,37 +200,22 @@ def _metric(
     scope: str = "dispatch",
     confidence: str = "high",
     note: str | None = None,
+    perturbation: str = "none",
 ) -> dict[str, Any]:
-    """Normalized metric envelope enforcing explicit provenance, unit, scope, and confidence."""
+    """Normalized metric envelope enforcing explicit provenance, unit, scope, confidence & perturbation."""
+    if provenance not in VALID_PROVENANCES:
+        raise ValueError(f"Invalid metric provenance: {provenance}")
     out: dict[str, Any] = {
         "value": value,
         "unit": unit,
         "provenance": provenance,
         "scope": scope,
         "confidence": confidence,
+        "perturbation": perturbation,
     }
     if note:
         out["note"] = note
     return out
-
-
-def _analyze_msl_source(code: str | None) -> dict[str, Any] | None:
-    """Static analysis of captured Metal Shading Language source (provenance: static_source)."""
-    if not code:
-        return None
-    return {
-        "provenance": "static_source",
-        "lines": code.count("\n") + 1,
-        "fma_ops": len(re.findall(r"\bfma\s*\(", code)),
-        "simdgroup_matrix_ops": len(re.findall(r"\bsimdgroup_(?:matrix|load|store|multiply_accumulate)\b", code)),
-        "simd_collective_ops": len(re.findall(r"\bsimd_(?:sum|max|min|shuffle|broadcast|prefix|ballot)\w*\b", code)),
-        "barriers": len(re.findall(r"\bthreadgroup_barrier\b", code)),
-        "atomics": len(re.findall(r"\batomic_\w+", code)),
-        "texture_ops": len(re.findall(r"\.(?:sample|read|write)\s*\(", code)),
-        "threadgroup_decls": len(re.findall(r"\bthreadgroup\b", code)),
-        "uses_fp16_bf16": bool(re.search(r"\b(?:half|bfloat)\d*\b", code)),
-        "uses_fp32": bool(re.search(r"\bfloat\d*\b", code)),
-    }
 
 
 def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dict[str, Any]:
@@ -335,22 +334,48 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
         elif _ts_in_intervals(ts, active_starts, merged_gpu) >= 0:
             active_stack_samples += 1
 
-    # Continuous native C/C++/Rust/Swift CPU stack samples (SIGPROF) correlated against GPU idle bubbles
+    # Continuous native CPU stacks (SIGPROF on-CPU + Mach wall-clock on-CPU & off-CPU blocked stacks)
     nat_bubble_leaf_counts: Counter[str] = Counter()
     nat_bubble_incl_counts: Counter[str] = Counter()
     nat_all_leaf_counts: Counter[str] = Counter()
     nat_all_incl_counts: Counter[str] = Counter()
+    off_cpu_leaf_counts: Counter[str] = Counter()
+    off_cpu_incl_counts: Counter[str] = Counter()
+    thread_state_acc: dict[tuple[int, int], dict[str, Any]] = {}
     nat_bubble_samples = 0
     nat_active_samples = 0
     nat_total_samples = 0
+    off_cpu_total_samples = 0
 
     for s in bundle.natstacks:
         ts = int(s.get("ts_ns", 0))
         frames = s.get("frames") or []
         if not frames or ts <= 0:
             continue
-        nat_total_samples += 1
+        skind = str(s.get("sample_kind") or "sigprof")
+        tstate = str(s.get("thread_state") or "running")
+        pid_s = int(s.get("pid", 0))
+        tid_s = int(s.get("tid", 0))
+        if skind.startswith("wall_"):
+            trec = thread_state_acc.setdefault(
+                (pid_s, tid_s),
+                {"pid": pid_s, "tid": tid_s, "samples": 0, "running": 0, "waiting": 0, "cpu_pct_sum": 0.0},
+            )
+            trec["samples"] += 1
+            if tstate == "running":
+                trec["running"] += 1
+            else:
+                trec["waiting"] += 1
+            trec["cpu_pct_sum"] += float(s.get("cpu_pct", 0.0))
+
         leaf = frames[0]
+        if skind == "wall_off_cpu":
+            off_cpu_total_samples += 1
+            off_cpu_leaf_counts[leaf] += 1
+            for f in set(frames):
+                off_cpu_incl_counts[f] += 1
+
+        nat_total_samples += 1
         nat_all_leaf_counts[leaf] += 1
         for f in set(frames):
             nat_all_incl_counts[f] += 1
@@ -391,6 +416,22 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
     cpu_hotspots = _format_hotspots(all_leaf_counts, all_incl_counts, total_stack_samples, limit=20)
     native_bubble_hotspots = _format_hotspots(nat_bubble_leaf_counts, nat_bubble_incl_counts, nat_bubble_samples, limit=20)
     native_cpu_hotspots = _format_hotspots(nat_all_leaf_counts, nat_all_incl_counts, nat_total_samples, limit=20)
+    off_cpu_hotspots = _format_hotspots(off_cpu_leaf_counts, off_cpu_incl_counts, off_cpu_total_samples, limit=20)
+    thread_summary = sorted(
+        [
+            {
+                "pid": r["pid"],
+                "tid": r["tid"],
+                "samples": r["samples"],
+                "on_cpu_pct": round(100.0 * r["running"] / max(1, r["samples"]), 1),
+                "off_cpu_pct": round(100.0 * r["waiting"] / max(1, r["samples"]), 1),
+                "avg_mach_cpu_pct": round(r["cpu_pct_sum"] / max(1, r["samples"]), 1),
+            }
+            for r in thread_state_acc.values()
+        ],
+        key=lambda x: x["samples"],
+        reverse=True,
+    )[:32]
     native_hotspots = [
         {"frame": fn, "count": cnt, "pct": 100.0 * cnt / max(1, sum(native_bubble_counts.values()))}
         for fn, cnt in native_bubble_counts.most_common(15)
@@ -417,20 +458,32 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
     # Command buffer stats & CPU sync waits
     cb_durs_us: list[float] = []
     queue_lat_us: list[float] = []
+    commit_to_sched_us: list[float] = []
+    sched_to_gpu_us: list[float] = []
     encode_durs_us: list[float] = []
     wait_durs_us: list[float] = []
     disps_per_cb: list[int] = []
     total_wait_ns = 0
     sync_cb_count = 0
+    cb_error_count = 0
+    cb_log_count = 0
 
     for cb in bundle.command_buffers:
         gs, ge = int(cb.get("gpu_start_ns", 0)), int(cb.get("gpu_end_ns", 0))
         cs, cm = int(cb.get("created_ns", 0)), int(cb.get("commit_ns", 0))
+        sc = int(cb.get("scheduled_ns", 0))
         ws, we = int(cb.get("wait_start_ns", 0)), int(cb.get("wait_end_ns", 0))
+        if cb.get("error") or int(cb.get("status", 4)) == 5:
+            cb_error_count += 1
+        cb_log_count += int(cb.get("log_count", 0))
         if ge > gs > 0:
             cb_durs_us.append((ge - gs) / 1e3)
             if cm > 0 and gs >= cm:
                 queue_lat_us.append((gs - cm) / 1e3)
+            if sc > 0 and cm > 0 and sc >= cm:
+                commit_to_sched_us.append((sc - cm) / 1e3)
+            if sc > 0 and gs >= sc:
+                sched_to_gpu_us.append((gs - sc) / 1e3)
         if cm > cs > 0:
             encode_durs_us.append((cm - cs) / 1e3)
         if we > ws > 0:
@@ -441,6 +494,8 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
 
     cb_durs_us.sort()
     queue_lat_us.sort()
+    commit_to_sched_us.sort()
+    sched_to_gpu_us.sort()
     encode_durs_us.sort()
     wait_durs_us.sort()
 
@@ -485,8 +540,15 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
         if n_disp == 0:
             continue
 
-        is_exact = (n_disp == 1) and (enc_dur_us > 0) and not enc.get("estimated_gpu_time", False)
-        per_disp_us = enc_dur_us / n_disp if n_disp > 0 else 0.0
+        is_exact = (
+            (n_disp == 1)
+            and (enc_dur_us > 0)
+            and not enc.get("estimated_gpu_time", False)
+            and enc.get("timing_scope") not in ("unsupported_unmeasured", "unmeasured", "cb_bounded_single_encoder")
+        )
+        enc_unmeasured = (enc_dur_us <= 0) or (enc.get("timing_scope") in ("unsupported_unmeasured", "unmeasured"))
+        enc_perturbation = str(enc.get("perturbation") or ("encoder_split_serial" if enc.get("split") else "none"))
+        per_disp_us = (enc_dur_us / n_disp) if (n_disp > 0 and not enc_unmeasured) else 0.0
 
         for d in dispatches:
             total_dispatches += 1
@@ -496,6 +558,10 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
                     micro_kernels_lt20us += 1
 
             kname = str(d.get("k") or "unknown_kernel")
+            # Deterministic kernel identity: distinct pipeline configurations / function constants stay separate
+            kkey = str(d.get("kernel_id") or kname)
+            fn_const_hash = d.get("fn_const_hash")
+            persistent_tg_hint = int(d.get("persistent_tg_hint", 0))
             cat = classify_kernel(kname, "compute")
             threads = int(d.get("threads", 0))
             tg = d.get("tg") or [1, 1, 1]
@@ -508,6 +574,7 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
             samplers = int(d.get("samplers", 0))
             arg_cnt = int(d.get("args", 0))
             is_indirect = bool(d.get("indirect", False))
+            is_icb = bool(d.get("icb", False))
 
             if threads > 0 and threads < simd:
                 tiny_thread_dispatches += 1
@@ -518,16 +585,21 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
             if simd_eff < 0.5:
                 low_simd_dispatches += 1
 
-            ks = kernel_stats.get(kname)
+            ks = kernel_stats.get(kkey)
             if ks is None:
                 ks = {
+                    "kernel_id": kkey,
                     "name": kname,
+                    "fn_const_hash": fn_const_hash,
+                    "persistent_tg_hint": persistent_tg_hint,
                     "category": cat,
                     "color": CATEGORY_COLORS.get(cat, "#64748b"),
                     "calls": 0,
                     "exact_calls": 0,
+                    "timed_calls": 0,
                     "total_gpu_us": 0.0,
                     "durs_us": [],
+                    "perturbations": set(),
                     "total_threads_sum": 0,
                     "tg_size_sum": 0,
                     "simd_eff_sum": 0.0,
@@ -537,18 +609,22 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
                     "samplers_max": 0,
                     "args_max": 0,
                     "indirect_calls": 0,
+                    "icb_calls": 0,
                     "simd_width": simd,
                     "max_tg": max_tg,
                     "sample_grid": d.get("grid"),
                     "sample_tg": tg,
                 }
-                kernel_stats[kname] = ks
+                kernel_stats[kkey] = ks
 
             ks["calls"] += 1
             if is_exact:
                 ks["exact_calls"] += 1
-            ks["total_gpu_us"] += per_disp_us
-            ks["durs_us"].append(per_disp_us)
+            if not enc_unmeasured:
+                ks["timed_calls"] += 1
+                ks["total_gpu_us"] += per_disp_us
+                ks["durs_us"].append(per_disp_us)
+            ks["perturbations"].add(enc_perturbation)
             ks["total_threads_sum"] += threads
             ks["tg_size_sum"] += tg_size
             ks["simd_eff_sum"] += simd_eff
@@ -563,6 +639,10 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
                 ks["args_max"] = arg_cnt
             if is_indirect:
                 ks["indirect_calls"] += 1
+            if is_icb:
+                ks["icb_calls"] += 1
+            if persistent_tg_hint > ks["persistent_tg_hint"]:
+                ks["persistent_tg_hint"] = persistent_tg_hint
             if 0 < max_tg < ks["max_tg"]:
                 ks["max_tg"] = max_tg
 
@@ -582,8 +662,13 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
     for ks in kernel_stats.values():
         durs = sorted(ks["durs_us"])
         calls = ks["calls"]
-        avg_us = ks["total_gpu_us"] / calls if calls else 0.0
+        timed_calls = ks["timed_calls"]
+        avg_us = (ks["total_gpu_us"] / timed_calls) if timed_calls else 0.0
         avg_bytes = ks["bound_bytes_sum"] / calls if calls else 0.0
+        non_none_perts = sorted(p for p in ks["perturbations"] if p != "none")
+        kernel_perturbation = non_none_perts[0] if len(non_none_perts) == 1 else (
+            ",".join(non_none_perts) if non_none_perts else "none"
+        )
         est_bw_gbs = (
             (avg_bytes / (avg_us * 1e-6)) / 1e9
             if (ks["exact_calls"] > 0 and avg_us > 0.1 and avg_bytes > 0)
@@ -668,9 +753,10 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
             k_recs.append("Launch geometry and compiler limits look healthy. Capture with `--gputrace` for Xcode AGX ALU/cache counters.")
 
         is_exact_k = ks["exact_calls"] == calls and calls > 0
-        src_code = bundle.shader_sources.get(ks["name"])
+        is_unmeasured_k = timed_calls == 0
+        src_code = bundle.shader_sources.get(ks["kernel_id"]) or bundle.shader_sources.get(ks["name"])
         static_msl = _analyze_msl_source(src_code)
-        refl_info = bundle.pso_reflections.get(ks["name"])
+        refl_info = bundle.pso_reflections.get(ks["kernel_id"]) or bundle.pso_reflections.get(ks["name"])
         bw_exceeds_dram = bool(est_bw_gbs is not None and est_bw_gbs > peak_bw_gbs * 1.15)
         bw_note = (
             "Exceeds DRAM ceiling: bound buffer length > actual slice transferred or L2-resident."
@@ -680,12 +766,17 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
 
         norm_metrics = {
             "gpu_duration_ns": _metric(
-                round(avg_us * 1000.0, 1),
+                round(avg_us * 1000.0, 1) if not is_unmeasured_k else None,
                 "ns",
-                "hardware" if is_exact_k else "estimated",
-                scope="dispatch" if is_exact_k else "encoder_averaged",
-                confidence="high" if is_exact_k else "low",
-                note=None if is_exact_k else "Encoder-level pass duration divided equally across batched dispatches.",
+                "unsupported" if is_unmeasured_k else ("hardware" if is_exact_k else "estimated"),
+                scope="unmeasured" if is_unmeasured_k else ("dispatch" if is_exact_k else "encoder_averaged"),
+                confidence="none" if is_unmeasured_k else ("high" if is_exact_k else "low"),
+                note=(
+                    "No per-encoder hardware timestamp counters were available for this dispatch."
+                    if is_unmeasured_k
+                    else (None if is_exact_k else "Encoder-level pass duration divided equally across batched dispatches.")
+                ),
+                perturbation=kernel_perturbation,
             ),
             "theoretical_occupancy": _metric(
                 round(est_occupancy_pct, 1),
@@ -718,32 +809,40 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
                 scope="dispatch",
                 confidence="low" if bw_exceeds_dram else ("medium" if est_bw_gbs is not None else "none"),
                 note=bw_note,
+                perturbation=kernel_perturbation,
             ),
             "dram_bytes_transferred": _metric(
                 None, "B", "unsupported", scope="dispatch", confidence="none",
                 note="Use `--gputrace` in Xcode Metal Debugger or `msight attach-xctrace`.",
             ),
             "l1_l2_cache_hit_rate": _metric(
-                None, "%", "imported" if bundle.hw_counters else "unsupported",
-                scope="device", confidence="high" if bundle.hw_counters else "none",
+                None, "%", "unsupported",
+                scope="dispatch", confidence="none",
+                note="Per-dispatch L1/L2 cache counters are not exposed via public Metal APIs; device-wide time-series available via xctrace.",
             ),
             "alu_utilization": _metric(
-                None, "%", "imported" if bundle.hw_counters else "unsupported",
-                scope="device", confidence="high" if bundle.hw_counters else "none",
+                None, "%", "unsupported",
+                scope="dispatch", confidence="none",
+                note="Per-dispatch ALU utilization is not exposed via public Metal APIs; device-wide time-series available via xctrace.",
             ),
             "compute_flops": _metric(
                 None, "FLOPs", "unsupported", scope="dispatch", confidence="none",
-                note="Hardware FLOP counters are not exposed via public Metal APIs.",
+                note="Hardware FLOP counters are not exposed via public Metal APIs; framework shape annotations enable software-derived FLOPs.",
             ),
         }
 
         kernels_out.append({
+            "kernel_id": ks["kernel_id"],
             "name": ks["name"],
+            "fn_const_hash": ks["fn_const_hash"],
+            "persistent_tg_hint": ks["persistent_tg_hint"] or (refl_info.get("persistent_tg_hint", 0) if refl_info else 0),
+            "icb_calls": ks["icb_calls"],
             "category": ks["category"],
             "color": ks["color"],
             "calls": calls,
             "exact": is_exact_k,
-            "timing_scope": "dispatch_hw" if is_exact_k else "encoder_averaged",
+            "timing_scope": "unmeasured" if is_unmeasured_k else ("dispatch_hw" if is_exact_k else "encoder_averaged"),
+            "perturbation": kernel_perturbation,
             "total_ms": ks["total_gpu_us"] / 1e3,
             "pct_gpu": 100.0 * ks["total_gpu_us"] / denom_gpu_us,
             "avg_us": avg_us,
@@ -780,13 +879,13 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
             "metrics": norm_metrics,
             "recommendations": k_recs,
             "provenance": {
-                "timing": "hardware" if is_exact_k else "estimated",
+                "timing": "unsupported" if is_unmeasured_k else ("hardware" if is_exact_k else "estimated"),
                 "launch_config": "measured",
                 "occupancy": "compiler",
                 "register_pressure": "compiler",
                 "simd_eff": "estimated",
                 "bandwidth": "estimated",
-                "cache_stalls": "imported" if bundle.hw_counters else "unsupported",
+                "cache_stalls": "apple_tooling" if bundle.hw_counters else "unsupported",
             },
         })
     kernels_out.sort(key=lambda r: (r["total_ms"], r["calls"]), reverse=True)
@@ -879,6 +978,8 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
     heap_suballoc_bytes = sum(int(a.get("bytes", 0)) for a in bundle.allocs if a.get("kind") == "heap_buf")
     heap_count = sum(1 for a in bundle.allocs if a.get("kind") == "heap")
     heap_arena_bytes = sum(int(a.get("bytes", 0)) for a in bundle.allocs if a.get("kind") == "heap")
+    tex_alloc_count = sum(1 for a in bundle.allocs if str(a.get("kind", "")).startswith(("texture", "heap_tex")))
+    tex_alloc_bytes = sum(int(a.get("bytes", 0)) for a in bundle.allocs if str(a.get("kind", "")).startswith(("texture", "heap_tex")))
     small_allocs = sum(1 for a in bundle.allocs if int(a.get("bytes", 0)) < 65536)
     small_alloc_pct = (100.0 * small_allocs / alloc_count) if alloc_count > 0 else 0.0
     measured_blit_bw_gbs = (
@@ -931,6 +1032,9 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
         "heap_arena_mb": round(heap_arena_bytes / (1024 * 1024), 2),
         "heap_suballoc_count": heap_suballoc_count,
         "heap_suballoc_mb": round(heap_suballoc_bytes / (1024 * 1024), 2),
+        "texture_alloc_count": tex_alloc_count,
+        "texture_alloc_mb": round(tex_alloc_bytes / (1024 * 1024), 2),
+        "residency_commits": len(bundle.residency_events),
         "small_alloc_lt64kb_pct": round(small_alloc_pct, 1),
         "measured_blit_bw_gbs": round(measured_blit_bw_gbs, 2) if measured_blit_bw_gbs is not None else None,
     }
@@ -975,6 +1079,94 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
     else:
         bottleneck_class = "Driver / Queue-Latency Bound"
 
+    for qe in bundle.queue_events:
+        if qe.get("op") == "signal":
+            event_signals += 1
+        elif qe.get("op") == "wait":
+            event_waits += 1
+
+    # Build explicit CPU -> Metal CB -> Encoder -> Dispatch causal graph + MTLEvent/MTLFence dependency edges
+    range_by_corr: dict[int, dict[str, Any]] = {}
+    for r in bundle.ranges:
+        cid = int(r.get("corr_id", 0))
+        if cid > 0:
+            range_by_corr[cid] = r
+
+    causal_edges: list[dict[str, Any]] = []
+    event_signal_map: dict[tuple[int, int, int], dict[str, Any]] = {}
+    for cb in bundle.command_buffers:
+        pid = int(cb.get("pid", 0))
+        cb_id = int(cb.get("id", 0))
+        cid = int(cb.get("corr_id", 0))
+        if cid > 0:
+            rng = range_by_corr.get(cid)
+            causal_edges.append({
+                "kind": "range_to_cb",
+                "corr_id": cid,
+                "parent_corr_id": int(cb.get("parent_corr_id", 0)) or (int(rng.get("parent_corr_id", 0)) if rng else 0),
+                "range_name": cb.get("active_range") or (rng.get("name") if rng else None),
+                "req_id": cb.get("req_id"),
+                "pid": pid,
+                "cb_id": cb_id,
+                "qid": int(cb.get("qid", 1)),
+                "gpu_us": round(max(0, int(cb.get("gpu_end_ns", 0)) - int(cb.get("gpu_start_ns", 0))) / 1e3, 2),
+            })
+        for ev in cb.get("events") or ():
+            ev_id = int(ev.get("ev_id", 0))
+            ev_val = int(ev.get("val", 0))
+            if ev.get("op") == "signal":
+                event_signal_map[(pid, ev_id, ev_val)] = {"cb_id": cb_id, "qid": int(cb.get("qid", 1))}
+            elif ev.get("op") == "wait":
+                src = event_signal_map.get((pid, ev_id, ev_val))
+                if src:
+                    causal_edges.append({
+                        "kind": "event_dep",
+                        "ev_id": ev_id,
+                        "val": ev_val,
+                        "pid": pid,
+                        "src_cb_id": src["cb_id"],
+                        "src_qid": src["qid"],
+                        "dst_cb_id": cb_id,
+                        "dst_qid": int(cb.get("qid", 1)),
+                        "cross_queue": src["qid"] != int(cb.get("qid", 1)),
+                    })
+
+    # Scheduling & multi-factor bottleneck classification
+    small_cbs = sum(
+        1 for cb in bundle.command_buffers
+        if (int(cb.get("gpu_end_ns", 0)) - int(cb.get("gpu_start_ns", 0))) < 300_000
+        and int(cb.get("disp_count", 0)) < 4
+    )
+    cb_frag_pct = (100.0 * small_cbs / len(bundle.command_buffers)) if bundle.command_buffers else 0.0
+    encode_total_us = sum(encode_durs_us)
+    span_us = max(1.0, (gpu_span_ns if gpu_span_ns > 0 else wall_ns) / 1e3)
+    cpu_sub_pct = min(100.0, 100.0 * encode_total_us / span_us)
+    sync_ovh_pct = min(100.0, 100.0 * (total_wait_ns / 1e3) / span_us)
+    starve_pct = min(100.0, 100.0 * (cpu_starved_ns / 1e3) / span_us)
+    cross_q_edges = sum(1 for e in causal_edges if e.get("kind") == "event_dep" and e.get("cross_queue"))
+
+    scheduling = {
+        "commit_to_sched_p50_us": round(_percentile(commit_to_sched_us, 50), 2) if commit_to_sched_us else None,
+        "commit_to_sched_p95_us": round(_percentile(commit_to_sched_us, 95), 2) if commit_to_sched_us else None,
+        "sched_to_gpu_p50_us": round(_percentile(sched_to_gpu_us, 50), 2) if sched_to_gpu_us else None,
+        "sched_to_gpu_p95_us": round(_percentile(sched_to_gpu_us, 95), 2) if sched_to_gpu_us else None,
+        "cb_fragmentation_pct": round(cb_frag_pct, 1),
+        "cpu_submission_overhead_pct": round(cpu_sub_pct, 1),
+        "sync_overhead_pct": round(sync_ovh_pct, 1),
+        "queue_starvation_pct": round(starve_pct, 1),
+        "correlated_cb_count": sum(1 for c in bundle.command_buffers if int(c.get("corr_id", 0)) > 0),
+        "cross_queue_event_edges": cross_q_edges,
+        "bottleneck": {
+            "class": bottleneck_class,
+            "confidence": "high" if len(bundle.command_buffers) >= 4 else "medium",
+            "evidence": (
+                f"GPU active {gpu_util_span_pct:.1f}%, CPU-starved {starve_pct:.1f}%, "
+                f"sync waits {sync_ovh_pct:.1f}% ({sync_cb_count}x), "
+                f"empty-queue commits {empty_queue_commits_pct:.0f}%, CB fragmentation {cb_frag_pct:.0f}%."
+            ),
+        },
+    }
+
     dependencies = {
         "bottleneck_class": bottleneck_class,
         "avg_queue_depth": round(avg_queue_depth, 2),
@@ -983,10 +1175,17 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
         "empty_queue_commits_pct": round(empty_queue_commits_pct, 1),
         "event_signals": event_signals,
         "event_waits": event_waits,
+        "shared_event_ops": len(bundle.shared_events),
+        "mtl4_queue_events": len(bundle.queue_events),
         "fence_updates": fence_updates,
         "fence_waits": fence_waits,
         "sync_wait_count": sync_cb_count,
         "sync_wait_total_ms": round(total_wait_ns / 1e6, 3),
+        "commit_to_sched_avg_us": round(sum(commit_to_sched_us) / len(commit_to_sched_us), 2) if commit_to_sched_us else None,
+        "sched_to_gpu_avg_us": round(sum(sched_to_gpu_us) / len(sched_to_gpu_us), 2) if sched_to_gpu_us else None,
+        "cb_error_count": cb_error_count,
+        "cb_log_count": cb_log_count,
+        "causal_edge_count": len(causal_edges),
     }
 
     # Instrumentation health & hardware capability discovery
@@ -1018,6 +1217,14 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
     cnt_failures = sum(int(s.get("counter_alloc_failures", 0)) for s in bundle.stats)
     drifts = [abs(int(s.get("clock_drift_ns", 0))) for s in bundle.stats if "clock_drift_ns" in s]
     max_drift_us = (max(drifts) / 1e3) if drifts else 0.0
+    gpu_ts_freqs = [int(m.get("gpu_timestamp_freq_hz", 0)) for m in bundle.metas if int(m.get("gpu_timestamp_freq_hz", 0)) > 0]
+    gpu_ts_freq_hz = gpu_ts_freqs[0] if gpu_ts_freqs else None
+    pert_modes = sorted({
+        str(e.get("perturbation") or ("encoder_split_serial" if e.get("split") else "none"))
+        for e in bundle.encoders
+    } - {"none"})
+    concurrent_split_cnt = sum(1 for e in bundle.encoders if e.get("perturbation") == "encoder_split_concurrent")
+    unattrib_batch_cbs = sum(1 for c in bundle.command_buffers if c.get("timing_scope") == "commit_batch_unattributed")
 
     health = {
         "supported_counter_sets": counter_sets,
@@ -1027,6 +1234,11 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
         "supports_dispatch_boundary": supports_dispatch,
         "supports_blit_boundary": supports_blit,
         "mtl4_counter_heap": mtl4_counter_heap,
+        "gpu_timestamp_freq_hz": gpu_ts_freq_hz,
+        "clock_anchors_count": len(bundle.clock_anchors),
+        "perturbation_modes": pert_modes,
+        "concurrent_encoders_split": concurrent_split_cnt,
+        "unattributed_batch_cbs": unattrib_batch_cbs,
         "nat_dropped_samples": nat_dropped,
         "counter_alloc_failures": cnt_failures,
         "clock_drift_us": round(max_drift_us, 2),
@@ -1036,19 +1248,19 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
     }
 
     provenance = {
-        "gpu_timestamps": "measured" if bundle.has_hw_timestamps else "estimated",
-        "kernel_timing": "measured" if (total_dispatches > 0 and exact_timed_dispatches == total_dispatches) else "estimated",
+        "gpu_timestamps": "hardware" if bundle.has_hw_timestamps else "unsupported",
+        "kernel_timing": "hardware" if (total_dispatches > 0 and exact_timed_dispatches == total_dispatches) else ("estimated" if total_enc_gpu_us > 0 else "unsupported"),
         "sync_waits": "measured",
         "queue_depth": "measured",
-        "iokit_gpu_util": "measured" if dev_utils else "unsupported",
+        "iokit_gpu_util": "hardware" if dev_utils else "unsupported",
         "cpu_stacks": "measured",
         "memory_allocs": "measured",
         "occupancy": "compiler",
         "register_pressure": "compiler",
         "simd_efficiency": "estimated",
         "kernel_bandwidth": "estimated",
-        "hw_counters": "xctrace" if bundle.hw_counters else "unsupported",
-        "cache_stalls": "xctrace" if bundle.hw_counters else "unsupported",
+        "hw_counters": "apple_tooling" if bundle.hw_counters else "unsupported",
+        "cache_stalls": "apple_tooling" if bundle.hw_counters else "unsupported",
     }
 
     alloc_by_mode: dict[str, dict[str, int]] = defaultdict(lambda: {"count": 0, "bytes": 0})
@@ -1145,6 +1357,56 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
         chip_spec=chip_spec,
     )
 
+    # Add inference-specific evidence-backed diagnostics (spec decode, MoE imbalance, host overhead/token)
+    spec_s = llm_analysis.get("speculative_decoding") or {}
+    if spec_s.get("detected") and spec_s.get("acceptance_rate_pct", 100.0) < 40.0:
+        diagnostics.append({
+            "severity": "warning",
+            "code": "LOW_SPEC_ACCEPTANCE",
+            "title": f"Low Speculative Decoding Acceptance ({spec_s['acceptance_rate_pct']:.1f}%)",
+            "metric": f"{spec_s['accepted_tokens']}/{spec_s['draft_tokens']} accepted (est speedup {spec_s.get('estimated_speedup_vs_target_only')}x)",
+            "observed_metric": f"{spec_s['acceptance_rate_pct']:.1f}% acceptance rate",
+            "detail": "Low draft-token acceptance causes wasted draft compute and target verification bandwidth.",
+            "evidence": f"Accepted {spec_s['accepted_tokens']} of {spec_s['draft_tokens']} drafted tokens across {spec_s['steps']} steps (draft overhead {spec_s['draft_overhead_pct']:.1f}%).",
+            "confidence": "high",
+            "possible_cause": "Draft model distribution diverges from target model or draft length K is too aggressive.",
+            "suggested_optimization": "Reduce draft length K, switch to a closer draft model / Eagle head, or disable spec decode on high-entropy prompts.",
+            "assumptions": "Reported directly from framework-emitted speculative decoding events.",
+        })
+    moe_s = llm_analysis.get("moe_routing") or {}
+    if moe_s.get("detected") and moe_s.get("max_to_mean_imbalance", 1.0) >= 2.5:
+        diagnostics.append({
+            "severity": "warning",
+            "code": "MOE_EXPERT_IMBALANCE",
+            "title": f"MoE Expert Load Imbalance ({moe_s['max_to_mean_imbalance']:.1f}x max/mean)",
+            "metric": f"Gini={moe_s['gini_imbalance']:.2f}, {moe_s['active_experts']} active experts",
+            "observed_metric": f"{moe_s['max_to_mean_imbalance']:.2f}x max/mean token skew",
+            "detail": "Token routing skew concentrates work on hot experts while under-utilizing grouped GEMM tiles.",
+            "evidence": f"{moe_s['total_routed_tokens']} tokens routed across {moe_s['active_experts']} experts (Gini {moe_s['gini_imbalance']:.3f}).",
+            "confidence": "high",
+            "possible_cause": "Skewed prompt distribution or router collapse toward a small subset of experts.",
+            "suggested_optimization": "Use dynamic grouped-GEMM tiling for skewed batch sizes and inspect per-expert token histograms.",
+            "assumptions": "Derived from framework-emitted router counts; per-expert GPU latency inside fused kernels is unsupported.",
+        })
+    es = llm_analysis.get("explicit_steps") or {}
+    if es.get("detected") and es.get("cpu_ms_per_decode_token") and es.get("gpu_ms_per_decode_token"):
+        cpu_t = float(es["cpu_ms_per_decode_token"])
+        gpu_t = float(es["gpu_ms_per_decode_token"])
+        if cpu_t > gpu_t * 0.4 and cpu_t >= 1.5:
+            diagnostics.append({
+                "severity": "warning",
+                "code": "HIGH_HOST_OVERHEAD_PER_TOKEN",
+                "title": f"Excessive Host Overhead per Decode Token ({cpu_t:.2f} ms CPU vs {gpu_t:.2f} ms GPU)",
+                "metric": f"{cpu_t:.2f} ms/tok CPU overhead",
+                "observed_metric": f"{cpu_t:.2f} ms host overhead vs {gpu_t:.2f} ms GPU active per token",
+                "detail": "Host Python/scheduler/encoding overhead adds substantial latency on every decode token.",
+                "evidence": f"Measured across {es['decode_steps']} decode steps (avg batch {es['avg_batch_size']}, sync {es.get('sync_ms_per_decode_token', 0):.2f} ms/tok).",
+                "confidence": "high",
+                "possible_cause": "Synchronous per-token sampling/readback, Python scheduler overhead, or fine-grained Metal CB commits.",
+                "suggested_optimization": "Enable async token scheduling, pipeline next-step encoding, and inspect off-CPU wall stacks.",
+                "assumptions": "Computed from framework step ranges correlated with hardware Metal GPU durations.",
+            })
+
     return {
         "overview": overview,
         "categories": categories_out,
@@ -1154,9 +1416,13 @@ def analyze_trace(bundle: TraceBundle, bubble_threshold_us: float = 20.0) -> dic
         "cpu_hotspots": cpu_hotspots,
         "native_bubble_hotspots": native_bubble_hotspots,
         "native_cpu_hotspots": native_cpu_hotspots,
+        "off_cpu_hotspots": off_cpu_hotspots,
+        "threads": thread_summary,
         "native_hotspots": native_hotspots,
         "hw_counters": hw_counter_summary,
         "dependencies": dependencies,
+        "scheduling": scheduling,
+        "causal_graph": causal_edges[:500],
         "system": system_telemetry,
         "memory_summary": memory_summary,
         "health": health,
@@ -1396,6 +1662,7 @@ def _analyze_llm_inference(
     theo_dense_toks_per_sec = (1000.0 / theo_dense_ms_per_tok) if (theo_dense_ms_per_tok and theo_dense_ms_per_tok > 0) else None
 
     bound_counts: Counter[str] = Counter(k.get("bound_type", "Memory / Overhead") for k in kernels)
+    structured = analyze_structured_inference(bundle, chip_spec)
 
     return {
         "chip": chip_spec,
@@ -1413,8 +1680,15 @@ def _analyze_llm_inference(
         "jitter_ratio_p99_p50": (p99_ms / p50_ms) if p50_ms > 0 else 1.0,
         "outlier_steps": outlier_count,
         "layer_folding": layer_folding,
+        "explicit_steps": structured["explicit_steps"],
+        "explicit_layers": structured["explicit_layers"],
+        "shape_roofline": structured["shape_roofline"],
+        "quantization": structured["quantization"],
+        "kv_cache": structured["kv_cache"],
+        "speculative_decoding": structured["speculative_decoding"],
+        "moe_routing": structured["moe_routing"],
         "moe": {
-            "detected": moe_cat["calls"] > 0,
+            "detected": moe_cat["calls"] > 0 or structured["moe_routing"]["detected"],
             "gpu_ms": moe_cat["total_ms"],
             "pct_gpu": moe_cat["pct_gpu"],
             "calls": moe_cat["calls"],
@@ -1861,12 +2135,14 @@ def diff_traces(analysis_a: dict[str, Any], analysis_b: dict[str, Any]) -> dict[
             "speedup_b_over_a": round(a_avg / b_avg, 2) if (a_avg > 0 and b_avg > 0) else None,
         })
 
+    regressions = detect_regressions(analysis_a, analysis_b)
     return {
         "name_a": oa["name"],
         "name_b": ob["name"],
         "metrics": metric_rows,
         "categories": category_rows,
         "kernel_diffs": kernel_diffs,
+        "regressions": regressions,
         "takeaways": takeaways,
     }
 
@@ -1884,6 +2160,7 @@ def build_ui_payload(bundle: TraceBundle, analysis: dict[str, Any], max_timeline
     for cb in bundle.command_buffers[:max_timeline_items]:
         gs, ge = int(cb.get("gpu_start_ns", 0)), int(cb.get("gpu_end_ns", 0))
         cs, cm = int(cb.get("created_ns", 0)), int(cb.get("commit_ns", 0))
+        sc = int(cb.get("scheduled_ns", 0))
         ws, we = int(cb.get("wait_start_ns", 0)), int(cb.get("wait_end_ns", 0))
         cb_bars.append({
             "id": cb.get("id"),
@@ -1897,10 +2174,16 @@ def build_ui_payload(bundle: TraceBundle, analysis: dict[str, Any], max_timeline
             "gpu_e": ms(ge) if ge > 0 else None,
             "cpu_s": ms(cs) if cs > 0 else None,
             "commit": ms(cm) if cm > 0 else None,
+            "sched": ms(sc) if sc > 0 else None,
             "wait_s": ms(ws) if ws > 0 else None,
             "wait_e": ms(we) if we > 0 else None,
             "wait_kind": cb.get("wait_kind"),
             "inflight": cb.get("inflight_at_commit"),
+            "timing_scope": cb.get("timing_scope"),
+            "corr_id": cb.get("corr_id"),
+            "active_range": cb.get("active_range"),
+            "req_id": cb.get("req_id"),
+            "error": cb.get("error"),
             "events": cb.get("events"),
             "native_stack": cb.get("native_stack"),
         })
@@ -1983,6 +2266,8 @@ def build_ui_payload(bundle: TraceBundle, analysis: dict[str, Any], max_timeline
             "samplers": samplers_d,
             "args": args_d,
             "indirect": indirect_d,
+            "perturbation": enc.get("perturbation") or ("encoder_split_serial" if enc.get("split") else "none"),
+            "timing_scope": enc.get("timing_scope"),
             "fences": enc.get("fences"),
             "kernels": disp_list,
         })
@@ -2045,6 +2330,8 @@ def build_ui_payload(bundle: TraceBundle, analysis: dict[str, Any], max_timeline
             "t": ms(ts),
             "pid": s.get("pid", 0),
             "kind": "native",
+            "sample_kind": s.get("sample_kind") or "sigprof",
+            "thread_state": s.get("thread_state") or "running",
             "in_bubble": bool(in_gpu_window and not in_active),
             "leaf": frames[0],
             "frames": frames[:10],

@@ -30,6 +30,13 @@ static NSString *kSrc =
  "    for (int i = 0; i < 128; i++) acc = fma(acc, 1.0001f, 0.0003f);\n"
  "    float4 px = tex.sample(smp, float2(0.5f, 0.5f));\n"
  "    out[tid] = acc + px.x;\n"
+ "}\n"
+ "kernel void msight_m4_kernel(\n"
+ "    device float *out [[buffer(0)]],\n"
+ "    uint tid [[thread_position_in_grid]]) {\n"
+ "    float acc = float(tid) * 0.001f;\n"
+ "    for (int i = 0; i < 256; i++) acc = fma(acc, 1.0001f, 0.0003f);\n"
+ "    out[tid] = acc;\n"
  "}\n";
 
 int main(void) {
@@ -53,8 +60,13 @@ int main(void) {
         hd.storageMode = MTLStorageModeShared;
         id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
         id<MTLBuffer> outBuf = [heap newBufferWithLength:65536 * sizeof(float) options:MTLResourceStorageModeShared];
+        outBuf.label = @"kv_cache_probe_buf";
         id<MTLBuffer> dstBuf = [dev newBufferWithLength:4 * 1024 * 1024 options:MTLResourceStorageModeShared];
         id<MTLBuffer> srcBuf = [dev newBufferWithLength:4 * 1024 * 1024 options:MTLResourceStorageModeShared];
+
+        /* Shared event CPU signal test */
+        id<MTLSharedEvent> sev = [dev newSharedEvent];
+        sev.signaledValue = 1;
 
         /* Indirect dispatch args */
         id<MTLBuffer> indBuf = [dev newBufferWithLength:sizeof(MTLDispatchThreadgroupsIndirectArguments)
@@ -130,6 +142,87 @@ int main(void) {
             lastCB = cb;
         }
         [lastCB waitUntilCompleted];
+
+        /* Phase 4: Metal 3 MTLDispatchTypeConcurrent encoder (verifies dispatchType & perturbation preservation) */
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> cenc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            [cenc setComputePipelineState:pso];
+            [cenc setBuffer:outBuf offset:0 atIndex:0];
+            [cenc setTexture:tex atIndex:0];
+            [cenc setSamplerState:smp atIndex:0];
+            [cenc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [cenc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [cenc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+
+        /* Phase 5: Metal 4 multi-CB batch commit (tests real MTL4CounterHeap & non-equal-split CB timing) */
+        SEL selNew4Q = NSSelectorFromString(@"newMTL4CommandQueue");
+        SEL selNew4CB = NSSelectorFromString(@"newCommandBuffer");
+        SEL selNew4Alloc = NSSelectorFromString(@"newCommandAllocator");
+        if ([dev respondsToSelector:selNew4Q] && [dev respondsToSelector:selNew4CB] && [dev respondsToSelector:selNew4Alloc]) {
+            id<MTLFunction> fn4 = [lib newFunctionWithName:@"msight_m4_kernel"];
+            id<MTLComputePipelineState> pso4 = [dev newComputePipelineStateWithFunction:fn4 error:&err];
+            id q4 = ((id(*)(id, SEL))(void *)objc_msgSend)(dev, selNew4Q);
+            id a4 = ((id(*)(id, SEL))(void *)objc_msgSend)(dev, selNew4Alloc);
+            id cb4_a = ((id(*)(id, SEL))(void *)objc_msgSend)(dev, selNew4CB);
+            id cb4_b = ((id(*)(id, SEL))(void *)objc_msgSend)(dev, selNew4CB);
+            Class atdCls = NSClassFromString(@"MTL4ArgumentTableDescriptor");
+            Class optsCls = NSClassFromString(@"MTL4CommitOptions");
+            if (pso4 && q4 && a4 && cb4_a && cb4_b && atdCls && optsCls) {
+                id atd = [atdCls new];
+                ((void(*)(id, SEL, NSUInteger))(void *)objc_msgSend)(atd, NSSelectorFromString(@"setMaxBufferBindCount:"), 4);
+                id at = ((id(*)(id, SEL, id, NSError **))(void *)objc_msgSend)(
+                    dev, NSSelectorFromString(@"newArgumentTableWithDescriptor:error:"), atd, &err);
+                ((void(*)(id, SEL, uint64_t, NSUInteger))(void *)objc_msgSend)(
+                    at, NSSelectorFromString(@"setAddress:atIndex:"), outBuf.gpuAddress + 1024, 0);
+
+                MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
+                rsd.initialCapacity = 4;
+                id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rsd error:&err];
+                if (rs) {
+                    [rs addAllocation:outBuf];
+                    [rs commit];
+                    ((void(*)(id, SEL, id))(void *)objc_msgSend)(q4, NSSelectorFromString(@"addResidencySet:"), rs);
+                }
+
+                SEL selBegin = NSSelectorFromString(@"beginCommandBufferWithAllocator:");
+                SEL selEnd = NSSelectorFromString(@"endCommandBuffer");
+                SEL selSetAT = NSSelectorFromString(@"setArgumentTable:");
+                SEL selCommitOpts = NSSelectorFromString(@"commit:count:options:");
+
+                /* CB A: small dispatch (16 TGs) */
+                ((void(*)(id, SEL, id))(void *)objc_msgSend)(cb4_a, selBegin, a4);
+                id encA = [cb4_a computeCommandEncoder];
+                [encA setComputePipelineState:pso4];
+                ((void(*)(id, SEL, id))(void *)objc_msgSend)(encA, selSetAT, at);
+                [encA dispatchThreadgroups:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [encA endEncoding];
+                ((void(*)(id, SEL))(void *)objc_msgSend)(cb4_a, selEnd);
+
+                /* CB B: larger dispatch (512 TGs) — must get its own distinct MTL4CounterHeap timing */
+                ((void(*)(id, SEL, id))(void *)objc_msgSend)(cb4_b, selBegin, a4);
+                id encB = [cb4_b computeCommandEncoder];
+                [encB setComputePipelineState:pso4];
+                ((void(*)(id, SEL, id))(void *)objc_msgSend)(encB, selSetAT, at);
+                [encB dispatchThreadgroups:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [encB endEncoding];
+                ((void(*)(id, SEL))(void *)objc_msgSend)(cb4_b, selEnd);
+
+                dispatch_semaphore_t done = dispatch_semaphore_create(0);
+                id opts = [optsCls new];
+                void (^fb)(id) = ^(id feedback) {
+                    (void)feedback;
+                    dispatch_semaphore_signal(done);
+                };
+                ((void(*)(id, SEL, id))(void *)objc_msgSend)(opts, NSSelectorFromString(@"addFeedbackHandler:"), fb);
+                id batch[2] = { cb4_a, cb4_b };
+                ((void(*)(id, SEL, const id *, NSUInteger, id))(void *)objc_msgSend)(q4, selCommitOpts, batch, 2, opts);
+                dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+            }
+        }
     }
     return 0;
 }
@@ -176,11 +269,13 @@ def run_correctness_check(dylib_path: str) -> tuple[bool, list[dict[str, Any]]]:
             env["MSIGHT_TRACK_BUFFERS"] = "1"
             env["MSIGHT_NATIVE_STACKS"] = "1"
             env["MSIGHT_NATIVE_HZ"] = "100"
-            t0 = time.perf_counter()
-            proc = subprocess.Popen([bin_path], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             telem = None
             if with_telem:
-                telem = TelemetrySampler(out_dir=out_dir, target_pid=proc.pid, hz=50.0)
+                telem = TelemetrySampler(out_dir=out_dir, target_pid=os.getpid(), hz=50.0)
+            t0 = time.perf_counter()
+            proc = subprocess.Popen([bin_path], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if telem:
+                telem.target_pid = proc.pid
                 telem.start()
             rc = proc.wait()
             if telem:
@@ -200,26 +295,31 @@ def run_correctness_check(dylib_path: str) -> tuple[bool, list[dict[str, Any]]]:
         health = a_pd["health"]
         mem = a_pd["memory_summary"]
         sys_t = a_tl["system"]
-        k = a_pd["kernels"][0] if a_pd["kernels"] else {}
+        k = next((row for row in a_pd["kernels"] if row.get("name") == "msight_check_kernel"), a_pd["kernels"][0] if a_pd["kernels"] else {})
 
-        # 1. Clock-domain alignment & drift
+        # 1. Clock-domain alignment, piecewise-linear anchors & GPU timestamp validity
+        mtl3_cbs = [cb for cb in b_pd.command_buffers if not cb.get("mtl4")]
+        mtl4_cbs = [cb for cb in b_pd.command_buffers if cb.get("mtl4")]
         monotonic_ok = all(
-            int(cb.get("gpu_end_ns", 0)) >= int(cb.get("gpu_start_ns", 0)) > 0
+            int(cb.get("gpu_end_ns", 0)) >= int(cb.get("gpu_start_ns", 0))
             for cb in b_pd.command_buffers
         )
+        mtl3_timed_ok = len(mtl3_cbs) == 12 and all(int(cb.get("gpu_end_ns", 0)) > int(cb.get("gpu_start_ns", 0)) > 0 for cb in mtl3_cbs)
         drift_ok = health["clock_drift_us"] < 1000.0
+        clk_ok = health.get("clock_anchors_count", 0) >= 2
         record(
-            "Clock-domain & GPU timestamp validity",
-            monotonic_ok and drift_ok and ov["cb_count"] == 11,
-            f"11/11 CBs valid, HW timestamps={ov['has_hw_timestamps']}, drift={health['clock_drift_us']:.2f} µs",
+            "Clock-domain, freq & GPU timestamp validity",
+            monotonic_ok and mtl3_timed_ok and drift_ok and clk_ok,
+            f"{len(mtl3_cbs)}/12 M3 CBs + {len(mtl4_cbs)} M4 CBs valid, anchors={health.get('clock_anchors_count')}, "
+            f"freq={health.get('gpu_timestamp_freq_hz')}, drift={health['clock_drift_us']:.2f} µs",
         )
 
         # 2. Host sync wait semantics (waitUntilCompleted race-free capture)
-        sync_ok = (ov["sync_wait_count"] == 6) and (ov["sync_wait_total_ms"] > 0.0)
+        sync_ok = (ov["sync_wait_count"] == 7) and (ov["sync_wait_total_ms"] > 0.0)
         record(
             "Host sync wait semantics (waitUntilCompleted)",
             sync_ok,
-            f"{ov['sync_wait_count']}/6 waits captured ({ov['sync_wait_total_ms']:.2f} ms total)",
+            f"{ov['sync_wait_count']}/7 waits captured ({ov['sync_wait_total_ms']:.2f} ms total)",
         )
 
         # 3. CPU/GPU dependencies: queue depth + MTLEvent + MTLFence
@@ -310,10 +410,49 @@ def run_correctness_check(dylib_path: str) -> tuple[bool, list[dict[str, Any]]]:
             f"dropped={health['nat_dropped_samples']}, cnt_err={health['counter_alloc_failures']}",
         )
 
-        # 9. Timeline vs --per-dispatch repeatability & overhead
+        # 9. Concurrent dispatch fidelity & Metal 4 multi-CB non-fabrication + M2 hooks
+        conc_encs_tl = [e for e in b_tl.encoders if int(e.get("dispatch_type", 0)) == 1]
+        conc_encs_pd = [e for e in b_pd.encoders if int(e.get("dispatch_type", 0)) == 1]
+        conc_pert_ok = (
+            len(conc_encs_tl) == 1
+            and len(conc_encs_pd) == 2
+            and all(e.get("perturbation") == "encoder_split_concurrent" for e in conc_encs_pd)
+        )
+        m4_ok = True
+        m4_detail = "Metal 4 unavailable on OS"
+        if mtl4_cbs:
+            m4_scopes = {c.get("timing_scope") for c in mtl4_cbs}
+            m4_durs = [int(c.get("gpu_end_ns", 0)) - int(c.get("gpu_start_ns", 0)) for c in mtl4_cbs]
+            m4_k = next((row for row in a_pd["kernels"] if row.get("name") == "msight_m4_kernel"), None)
+            # outBuf is 262144 bytes, bound at +1024 offset -> remaining_bytes = 261120!
+            m4_addr_ok = bool(m4_k and abs(m4_k["avg_bound_mb"] * 1024 * 1024 - 261120) < 16)
+            m4_ok = (len(mtl4_cbs) == 2) and (m4_scopes == {"counter_heap"}) and all(d > 0 for d in m4_durs) and (m4_durs[0] != m4_durs[1]) and m4_addr_ok
+            m4_detail = f"2 M4 CBs scopes={sorted(m4_scopes)}, durs_ns={m4_durs}, argtable_subrange_ok={m4_addr_ok}"
+        record(
+            "Concurrent dispatch fidelity & M4 batch/ArgTable",
+            conc_pert_ok and m4_ok,
+            f"conc_tl={len(conc_encs_tl)}, conc_pd={len(conc_encs_pd)}, {m4_detail}",
+        )
+
+        # 10. Milestone 2 resource/scheduling hooks (setLabel, textures, residency, shared_ev, scheduled_ns)
+        has_late_label = any(a.get("label") == "kv_cache_probe_buf" for a in b_pd.allocs)
+        has_tex_alloc = mem.get("texture_alloc_count", 0) >= 1
+        has_sched = deps.get("commit_to_sched_avg_us") is not None
+        has_shared_ev = deps.get("shared_event_ops", 0) >= 1
+        has_residency = (not mtl4_cbs) or (mem.get("residency_commits", 0) >= 1)
+        m2_ok = has_late_label and has_tex_alloc and has_sched and has_shared_ev and has_residency
+        record(
+            "M2 hooks (setLabel, textures, residency, sched)",
+            m2_ok,
+            f"label={has_late_label}, tex={mem.get('texture_alloc_count')}, res={mem.get('residency_commits')}, "
+            f"sev={deps.get('shared_event_ops')}, c2s={deps.get('commit_to_sched_avg_us')} µs",
+        )
+
+        # 10. Timeline vs --per-dispatch repeatability & overhead
         tl_d = a_tl["overview"]["dispatch_count"]
         pd_d = a_pd["overview"]["dispatch_count"]
-        rep_ok = (tl_d == 14 and pd_d == 14 and a_tl["overview"]["gpu_active_ms"] > 0 and ov["gpu_active_ms"] > 0)
+        expected_d = 18 if mtl4_cbs else 16
+        rep_ok = (tl_d == expected_d and pd_d == expected_d and a_tl["overview"]["gpu_active_ms"] > 0 and ov["gpu_active_ms"] > 0)
         record(
             "Repeatability & instrumentation overhead",
             rep_ok,

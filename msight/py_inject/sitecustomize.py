@@ -204,5 +204,25 @@ def _bootstrap() -> None:
             sampler.start()
         os.register_at_fork(after_in_child=_after_fork)
 
+    # Optional zero-code framework adapters enabled via `msight record --adapter vllm_metal,mlx,torch_mps`
+    adapters_env = os.environ.get("MSIGHT_ADAPTERS", "").strip()
+    if adapters_env:
+        msight_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        if msight_root not in sys.path:
+            sys.path.append(msight_root)
+        for name in [x.strip().lower() for x in adapters_env.split(",") if x.strip()]:
+            try:
+                if name in ("vllm", "vllm_metal", "vllm-metal"):
+                    from msight.adapters.vllm_metal import install_vllm_metal_adapter
+                    install_vllm_metal_adapter()
+                elif name == "mlx":
+                    from msight.adapters.mlx_adapter import install_mlx_adapter
+                    install_mlx_adapter()
+                elif name in ("torch", "mps", "torch_mps", "torch-mps"):
+                    from msight.adapters.torch_mps import install_torch_mps_adapter
+                    install_torch_mps_adapter()
+            except Exception:
+                pass
+
 
 _bootstrap()

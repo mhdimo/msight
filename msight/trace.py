@@ -2,13 +2,81 @@
 
 from __future__ import annotations
 
+import bisect
 import glob
+import gzip
+import io
 import json
 import os
 import subprocess
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    from compression import zstd as _zstd  # Python 3.14+ stdlib
+except Exception:
+    _zstd = None
+
+# Sentinel value matching Metal's MTLCounterErrorValue (~0ULL)
+MTL_COUNTER_ERROR_VALUE = (1 << 64) - 1
+
+
+def calibrate_gpu_tick(
+    raw_tick: int,
+    anchors: list[tuple[int, int, int]],
+    default_freq_hz: int = 0,
+    tick_domain: str = "mtl3_sample_ts",
+) -> int:
+    """Convert a Metal GPU timestamp into CLOCK_UPTIME_RAW nanoseconds via piecewise-linear calibration.
+
+    Empirically verified on Apple Silicon (macOS 27.2 / M5):
+    - `mtl3_sample_ts` (`MTLCounterSampleBuffer` & `sampleTimestamps:`): GPU counter values are in the
+      `sampleTimestamps:` domain (1 GHz nanoseconds on Apple Silicon). Piecewise-linear interpolation
+      between `(gpu_ts, cpu_ns)` anchors eliminates static offset and thermal/PLL drift.
+    - `mtl4_raw_freq` (`MTL4CounterHeap`): raw hardware ticks running at `MTLDevice.queryTimestampFrequency`
+      (24 MHz on Apple Silicon). Scaled by `1e9 / freq_hz` into GPU nanoseconds first, then mapped
+      through the same piecewise-linear `(gpu_ts, cpu_ns)` anchors.
+    """
+    if raw_tick <= 0 or raw_tick >= MTL_COUNTER_ERROR_VALUE:
+        return 0
+    if not anchors:
+        return 0
+
+    if tick_domain == "mtl4_raw_freq":
+        freq = anchors[0][2] or default_freq_hz
+        if freq > 0:
+            gpu_ns = (raw_tick * 1_000_000_000) // freq
+        else:
+            gpu_ns = raw_tick
+    else:
+        gpu_ns = raw_tick
+
+    if len(anchors) == 1:
+        g0, c0, _ = anchors[0]
+        res = c0 + (gpu_ns - g0)
+        return res if res > 0 else 0
+
+    gpu_ticks = [a[0] for a in anchors]
+    idx = bisect.bisect_right(gpu_ticks, gpu_ns) - 1
+    if idx < 0:
+        g0, c0, _ = anchors[0]
+        g1, c1, _ = anchors[1]
+    elif idx >= len(anchors) - 1:
+        g0, c0, _ = anchors[-2]
+        g1, c1, _ = anchors[-1]
+    else:
+        g0, c0, _ = anchors[idx]
+        g1, c1, _ = anchors[idx + 1]
+
+    dg = g1 - g0
+    dc = c1 - c0
+    if dg > 0 and dc > 0:
+        res = c0 + ((gpu_ns - g0) * dc) // dg
+        return res if res > 0 else 0
+
+    res = c0 + (gpu_ns - g0)
+    return res if res > 0 else 0
 
 
 @dataclass
@@ -29,6 +97,11 @@ class TraceBundle:
     marks: list[dict[str, Any]] = field(default_factory=list)
     tokens: list[dict[str, Any]] = field(default_factory=list)
     stats: list[dict[str, Any]] = field(default_factory=list)
+    clock_anchors: list[dict[str, Any]] = field(default_factory=list)
+    residency_events: list[dict[str, Any]] = field(default_factory=list)
+    shared_events: list[dict[str, Any]] = field(default_factory=list)
+    queue_events: list[dict[str, Any]] = field(default_factory=list)
+    framework_events: list[dict[str, Any]] = field(default_factory=list)
     shader_sources: dict[str, str] = field(default_factory=dict)
     pso_reflections: dict[str, dict[str, Any]] = field(default_factory=dict)
     t0_ns: int = 0
@@ -56,14 +129,89 @@ class TraceBundle:
 
 def _discover_jsonl_files(path: str) -> list[str]:
     if os.path.isdir(path):
-        return sorted(glob.glob(os.path.join(path, "*.jsonl")))
+        found: list[str] = []
+        for pat in ("*.jsonl", "*.jsonl.zst", "*.jsonl.gz"):
+            found.extend(glob.glob(os.path.join(path, pat)))
+        return sorted(found)
     if os.path.isfile(path):
         return [path]
     raise FileNotFoundError(f"Trace path not found: {path}")
 
 
-def load_trace(path: str, name: str | None = None) -> TraceBundle:
-    """Load an msight trace directory or single JSONL file into a normalized TraceBundle."""
+def _iter_trace_lines(fp: str) -> Iterator[str]:
+    """Stream lines from raw .jsonl, .jsonl.gz, or .jsonl.zst without loading the whole file."""
+    if fp.endswith(".gz"):
+        with gzip.open(fp, "rt", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                yield line
+    elif fp.endswith(".zst"):
+        if _zstd is None:
+            raise RuntimeError(f"Cannot read {fp}: Python zstd support requires Python 3.14+ (compression.zstd).")
+        with open(fp, "rb") as raw_f:
+            with _zstd.ZstdFile(raw_f, "rb") as zf:
+                with io.TextIOWrapper(zf, encoding="utf-8", errors="replace") as tf:
+                    for line in tf:
+                        yield line
+    else:
+        with open(fp, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                yield line
+
+
+def compress_trace_dir(trace_dir: str, codec: str = "zstd", remove_raw: bool = False) -> list[str]:
+    """Compress raw .jsonl files inside a trace directory into .jsonl.zst (or .jsonl.gz)."""
+    if codec == "zstd" and _zstd is None:
+        codec = "gzip"
+    out_files: list[str] = []
+    for raw_path in sorted(glob.glob(os.path.join(trace_dir, "*.jsonl"))):
+        if codec == "zstd":
+            dst = raw_path + ".zst"
+            with open(raw_path, "rb") as fin, open(dst, "wb") as fout:
+                with _zstd.ZstdFile(fout, "wb") as zout:
+                    while True:
+                        chunk = fin.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        zout.write(chunk)
+        else:
+            dst = raw_path + ".gz"
+            with open(raw_path, "rb") as fin, gzip.open(dst, "wb", compresslevel=6) as gout:
+                while True:
+                    chunk = fin.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    gout.write(chunk)
+        out_files.append(dst)
+        if remove_raw:
+            os.remove(raw_path)
+    return out_files
+
+
+def _record_in_window(rec: dict[str, Any], start_ns: int | None, end_ns: int | None) -> bool:
+    if start_ns is None and end_ns is None:
+        return True
+    t = rec.get("t")
+    # Always retain structural headers, symbol/PSO tables, clock anchors & stats
+    if t in ("meta", "sym", "src", "pso", "clk", "stats", "label"):
+        return True
+    ts_lo = int(rec.get("gpu_start_ns") or rec.get("start_ns") or rec.get("ts_ns") or rec.get("commit_ns") or rec.get("created_ns") or 0)
+    ts_hi = int(rec.get("gpu_end_ns") or rec.get("end_ns") or rec.get("ts_ns") or ts_lo)
+    if ts_lo == 0 and ts_hi == 0:
+        return True
+    if start_ns is not None and ts_hi < start_ns:
+        return False
+    if end_ns is not None and ts_lo > end_ns:
+        return False
+    return True
+
+
+def load_trace(
+    path: str,
+    name: str | None = None,
+    start_ns: int | None = None,
+    end_ns: int | None = None,
+) -> TraceBundle:
+    """Load an msight trace directory or single JSONL(.zst/.gz) file into a normalized TraceBundle."""
     files = _discover_jsonl_files(path)
     if not files:
         raise ValueError(f"No .jsonl trace files found in {path}")
@@ -71,60 +219,81 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
     bundle_name = name or os.path.basename(os.path.normpath(path))
     bundle = TraceBundle(path=os.path.abspath(path), name=bundle_name)
     sym_tables: dict[int, dict[int, str]] = {}
+    sym_cfgs: dict[int, dict[int, str]] = {}
+    sym_const_hashes: dict[int, dict[int, str]] = {}
     src_records: list[tuple[int, int, str]] = []
     pso_records: list[tuple[int, int, dict[str, Any]]] = []
     sync_events: list[dict[str, Any]] = []
+    label_updates: list[dict[str, Any]] = []
 
     for fp in files:
-        with open(fp, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                t = rec.get("t")
-                if t == "sym":
-                    pid = int(rec.get("pid", 0))
-                    sym_tables.setdefault(pid, {})[int(rec.get("id", 0))] = str(rec.get("k") or "unknown")
-                elif t == "src":
-                    code = rec.get("code")
-                    if isinstance(code, str) and code:
-                        src_records.append((int(rec.get("pid", 0)), int(rec.get("id", 0)), code))
-                elif t == "pso":
-                    pso_records.append((int(rec.get("pid", 0)), int(rec.get("id", 0)), rec))
-                elif t == "stats":
-                    bundle.stats.append(rec)
-                elif t == "meta":
-                    bundle.metas.append(rec)
-                elif t == "cb":
-                    bundle.command_buffers.append(rec)
-                elif t == "sync":
-                    sync_events.append(rec)
-                elif t == "enc":
-                    bundle.encoders.append(rec)
-                elif t == "alloc":
-                    bundle.allocs.append(rec)
-                elif t == "free":
-                    bundle.frees.append(rec)
-                elif t == "mem":
-                    bundle.mem_samples.append(rec)
-                elif t == "pystack":
-                    bundle.pystacks.append(rec)
-                elif t == "natstack":
-                    bundle.natstacks.append(rec)
-                elif t == "hwcnt":
-                    bundle.hw_counters.append(rec)
-                elif t == "telem":
-                    bundle.telemetry.append(rec)
-                elif t == "range":
-                    bundle.ranges.append(rec)
-                elif t == "mark":
-                    bundle.marks.append(rec)
-                elif t == "tok":
-                    bundle.tokens.append(rec)
+        for line in _iter_trace_lines(fp):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not _record_in_window(rec, start_ns, end_ns):
+                continue
+            t = rec.get("t")
+            if t == "sym":
+                pid = int(rec.get("pid", 0))
+                sid = int(rec.get("id", 0))
+                sym_tables.setdefault(pid, {})[sid] = str(rec.get("k") or "unknown")
+                if rec.get("cfg"):
+                    sym_cfgs.setdefault(pid, {})[sid] = str(rec["cfg"])
+                if rec.get("fn_const_hash"):
+                    sym_const_hashes.setdefault(pid, {})[sid] = str(rec["fn_const_hash"])
+            elif t == "src":
+                code = rec.get("code")
+                if isinstance(code, str) and code:
+                    src_records.append((int(rec.get("pid", 0)), int(rec.get("id", 0)), code))
+            elif t == "pso":
+                pso_records.append((int(rec.get("pid", 0)), int(rec.get("id", 0)), rec))
+            elif t == "stats":
+                bundle.stats.append(rec)
+            elif t == "clk":
+                bundle.clock_anchors.append(rec)
+            elif t == "label":
+                label_updates.append(rec)
+            elif t == "residency":
+                bundle.residency_events.append(rec)
+            elif t == "shared_ev":
+                bundle.shared_events.append(rec)
+            elif t == "q_ev":
+                bundle.queue_events.append(rec)
+            elif t == "fw_ev":
+                bundle.framework_events.append(rec)
+            elif t == "meta":
+                bundle.metas.append(rec)
+            elif t == "cb":
+                bundle.command_buffers.append(rec)
+            elif t == "sync":
+                sync_events.append(rec)
+            elif t == "enc":
+                bundle.encoders.append(rec)
+            elif t == "alloc":
+                bundle.allocs.append(rec)
+            elif t == "free":
+                bundle.frees.append(rec)
+            elif t == "mem":
+                bundle.mem_samples.append(rec)
+            elif t == "pystack":
+                bundle.pystacks.append(rec)
+            elif t == "natstack":
+                bundle.natstacks.append(rec)
+            elif t == "hwcnt":
+                bundle.hw_counters.append(rec)
+            elif t == "telem":
+                bundle.telemetry.append(rec)
+            elif t == "range":
+                bundle.ranges.append(rec)
+            elif t == "mark":
+                bundle.marks.append(rec)
+            elif t == "tok":
+                bundle.tokens.append(rec)
 
     # Merge post-completion sync wait events onto their matching command buffers
     if sync_events:
@@ -146,29 +315,53 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
                 cb["wait_end_ns"] = we
                 cb["wait_kind"] = kind
 
-    # Resolve interned integer kernel symbol IDs back to strings (backward compatible with string "k")
+    # Apply post-creation MTLBuffer/MTLTexture setLabel: updates onto matching alloc records
+    if label_updates and bundle.allocs:
+        alloc_map = {(int(a.get("pid", 0)), int(a.get("buf_id", 0))): a for a in bundle.allocs}
+        for lu in label_updates:
+            a = alloc_map.get((int(lu.get("pid", 0)), int(lu.get("buf_id", 0))))
+            if a and lu.get("label"):
+                a["label"] = str(lu["label"])
+
+    # Resolve interned integer kernel symbol IDs back to strings + deterministic kernel_id
     if sym_tables:
         for e in bundle.encoders:
-            pid_syms = sym_tables.get(int(e.get("pid", 0)))
+            pid = int(e.get("pid", 0))
+            pid_syms = sym_tables.get(pid)
             if not pid_syms:
                 continue
+            pid_cfgs = sym_cfgs.get(pid, {})
+            pid_fch = sym_const_hashes.get(pid, {})
             for d in e.get("dispatches") or ():
                 k = d.get("k")
                 if isinstance(k, int):
-                    d["k"] = pid_syms.get(k, f"sym_{k}")
+                    kname = pid_syms.get(k, f"sym_{k}")
+                    d["k"] = kname
+                    if k in pid_cfgs:
+                        d["kernel_id"] = pid_cfgs[k]
+                    if k in pid_fch:
+                        d["fn_const_hash"] = pid_fch[k]
         for pid, sid, code in src_records:
             kname = sym_tables.get(pid, {}).get(sid)
+            kcfg = sym_cfgs.get(pid, {}).get(sid)
             if kname and kname not in bundle.shader_sources:
                 bundle.shader_sources[kname] = code
+            if kcfg and kcfg not in bundle.shader_sources:
+                bundle.shader_sources[kcfg] = code
         for pid, sid, pso_rec in pso_records:
             kname = sym_tables.get(pid, {}).get(sid)
+            kcfg = sym_cfgs.get(pid, {}).get(sid)
+            info = {
+                "max_tg": int(pso_rec.get("max_tg", 1024)),
+                "simd": int(pso_rec.get("simd", 32)),
+                "static_tg_mem": int(pso_rec.get("static_tg_mem", 0)),
+                "persistent_tg_hint": int(pso_rec.get("persistent_tg_hint", 0)),
+                "bindings": pso_rec.get("bindings") or [],
+            }
             if kname and kname not in bundle.pso_reflections:
-                bundle.pso_reflections[kname] = {
-                    "max_tg": int(pso_rec.get("max_tg", 1024)),
-                    "simd": int(pso_rec.get("simd", 32)),
-                    "static_tg_mem": int(pso_rec.get("static_tg_mem", 0)),
-                    "bindings": pso_rec.get("bindings") or [],
-                }
+                bundle.pso_reflections[kname] = info
+            if kcfg and kcfg not in bundle.pso_reflections:
+                bundle.pso_reflections[kcfg] = info
 
     bundle.tokens.sort(key=lambda tk: tk.get("ts_ns", 0))
 
@@ -187,6 +380,94 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
     bundle.telemetry.sort(key=lambda tm: tm.get("ts_ns", 0))
     bundle.ranges.sort(key=lambda r: r.get("start_ns", 0))
     bundle.marks.sort(key=lambda m: m.get("ts_ns", 0))
+    bundle.framework_events.sort(key=lambda fe: fe.get("ts_ns", 0))
+    bundle.clock_anchors.sort(key=lambda a: (int(a.get("pid", 0)), int(a.get("gpu_tick", 0)), int(a.get("cpu_ns", 0))))
+
+    # Apply piecewise-linear GPU->CPU clock calibration to encoders carrying raw GPU counter ticks
+    pid_anchors: dict[int, list[tuple[int, int, int]]] = {}
+    pid_freq: dict[int, int] = {}
+    for m in bundle.metas:
+        pid = int(m.get("pid", 0))
+        fq = int(m.get("gpu_timestamp_freq_hz", 0))
+        if fq > 0:
+            pid_freq[pid] = fq
+    for ca in bundle.clock_anchors:
+        pid = int(ca.get("pid", 0))
+        gt = int(ca.get("gpu_tick", 0))
+        ct = int(ca.get("cpu_ns", 0))
+        fq = int(ca.get("freq_hz", 0)) or pid_freq.get(pid, 0)
+        if gt > 0 and ct > 0:
+            alist = pid_anchors.setdefault(pid, [])
+            if not alist or gt > alist[-1][0]:
+                alist.append((gt, ct, fq))
+
+    if pid_anchors:
+        recal_cb_bounds: dict[tuple[int, int], list[int]] = {}
+        for e in bundle.encoders:
+            pid = int(e.get("pid", 0))
+            anchors = pid_anchors.get(pid)
+            ts_tick = int(e.get("gpu_start_tick", 0))
+            te_tick = int(e.get("gpu_end_tick", 0))
+            tdom = str(e.get("tick_domain") or "mtl3_sample_ts")
+            if anchors and ts_tick > 0 and te_tick >= ts_tick and te_tick < MTL_COUNTER_ERROR_VALUE:
+                cs = calibrate_gpu_tick(ts_tick, anchors, default_freq_hz=pid_freq.get(pid, 0), tick_domain=tdom)
+                ce = calibrate_gpu_tick(te_tick, anchors, default_freq_hz=pid_freq.get(pid, 0), tick_domain=tdom)
+                if cs > 0 and ce >= cs:
+                    e["gpu_start_ns"] = cs
+                    e["gpu_end_ns"] = ce
+                    e["clock_calibrated"] = "piecewise_linear" if len(anchors) >= 2 else "single_anchor_freq"
+                    cb_key = (pid, int(e.get("cb_id", 0)))
+                    b = recal_cb_bounds.get(cb_key)
+                    if b is None:
+                        recal_cb_bounds[cb_key] = [cs, ce]
+                    else:
+                        if cs < b[0]:
+                            b[0] = cs
+                        if ce > b[1]:
+                            b[1] = ce
+        for cb in bundle.command_buffers:
+            if cb.get("timing_scope") == "counter_heap":
+                b = recal_cb_bounds.get((int(cb.get("pid", 0)), int(cb.get("id", 0))))
+                if b and b[1] >= b[0] > 0:
+                    cb["gpu_start_ns"] = b[0]
+                    cb["gpu_end_ns"] = b[1]
+
+    # Enforce timestamp monotonicity on all CBs and encoders
+    for cb in bundle.command_buffers:
+        gs, ge = int(cb.get("gpu_start_ns", 0)), int(cb.get("gpu_end_ns", 0))
+        if gs > 0 and ge < gs:
+            cb["gpu_end_ns"] = gs
+    for e in bundle.encoders:
+        gs, ge = int(e.get("gpu_start_ns", 0)), int(e.get("gpu_end_ns", 0))
+        if gs > 0 and ge < gs:
+            e["gpu_end_ns"] = gs
+
+    # Single-encoder CB-bounded fallback ONLY when exactly 1 encoder shares a single-CB timing window.
+    # NEVER divide a CB's GPU duration equally across N > 1 unmeasured encoders (measurement integrity).
+    enc_by_cb: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    for e in bundle.encoders:
+        key = (int(e.get("pid", 0)), int(e.get("cb_id", 0)))
+        enc_by_cb.setdefault(key, []).append(e)
+
+    cb_map = {(int(c.get("pid", 0)), int(c.get("id", 0))): c for c in bundle.command_buffers}
+    for key, encs in enc_by_cb.items():
+        cb = cb_map.get(key)
+        if not cb or cb.get("timing_scope") == "commit_batch_unattributed":
+            continue
+        cb_gs = int(cb.get("gpu_start_ns", 0))
+        cb_ge = int(cb.get("gpu_end_ns", 0))
+        if cb_ge > cb_gs > 0:
+            missing = [e for e in encs if not (int(e.get("gpu_end_ns", 0)) > int(e.get("gpu_start_ns", 0)) > 0)]
+            if len(encs) == 1 and len(missing) == 1:
+                e = encs[0]
+                e["gpu_start_ns"] = cb_gs
+                e["gpu_end_ns"] = cb_ge
+                e["estimated_gpu_time"] = True
+                e["timing_scope"] = "cb_bounded_single_encoder"
+            elif missing:
+                for e in missing:
+                    if not e.get("timing_scope") or e.get("timing_scope") == "unmeasured":
+                        e["timing_scope"] = "unsupported_unmeasured"
 
     starts: list[int] = []
     ends: list[int] = []
@@ -226,29 +507,6 @@ def load_trace(path: str, name: str | None = None) -> TraceBundle:
     if starts and ends:
         bundle.t0_ns = min(starts)
         bundle.t_end_ns = max(ends)
-
-    # Backfill encoder GPU timing from parent CB if hardware counter wasn't present (e.g. Metal 4)
-    enc_by_cb: dict[tuple[int, int], list[dict[str, Any]]] = {}
-    for e in bundle.encoders:
-        key = (int(e.get("pid", 0)), int(e.get("cb_id", 0)))
-        enc_by_cb.setdefault(key, []).append(e)
-
-    cb_map = {(int(c.get("pid", 0)), int(c.get("id", 0))): c for c in bundle.command_buffers}
-    for key, encs in enc_by_cb.items():
-        cb = cb_map.get(key)
-        if not cb:
-            continue
-        cb_gs = cb.get("gpu_start_ns", 0)
-        cb_ge = cb.get("gpu_end_ns", 0)
-        if cb_ge > cb_gs:
-            missing = [e for e in encs if not (e.get("gpu_end_ns", 0) > e.get("gpu_start_ns", 0))]
-            if missing and len(missing) == len(encs):
-                span = cb_ge - cb_gs
-                step = span // max(1, len(encs))
-                for idx, e in enumerate(encs):
-                    e["gpu_start_ns"] = cb_gs + idx * step
-                    e["gpu_end_ns"] = cb_ge if idx == len(encs) - 1 else cb_gs + (idx + 1) * step
-                    e["estimated_gpu_time"] = True
 
     return bundle
 
@@ -441,7 +699,13 @@ def export_perfetto(bundle: TraceBundle, out_path: str) -> None:
         json.dump({"traceEvents": events, "displayTimeUnit": "ms"}, f)
 
 
-def import_xctrace(trace_bundle_path: str, out_dir: str, tag: str | None = None, counters_only: bool = False) -> str:
+def import_xctrace(
+    trace_bundle_path: str,
+    out_dir: str,
+    tag: str | None = None,
+    counters_only: bool = False,
+    align_offset_ns: int = 0,
+) -> str:
     """Import an Xcode Instruments Metal System Trace / GPU Counters (.trace) into msight JSONL format.
 
     Extracts both GPU interval timelines and Apple Silicon GPU hardware counter channels
@@ -627,8 +891,10 @@ def import_xctrace(trace_bundle_path: str, out_dir: str, tag: str | None = None,
             if metrics:
                 records.append({
                     "t": "hwcnt",
-                    "ts_ns": ts_ns,
+                    "ts_ns": ts_ns + align_offset_ns if ts_ns > 0 else 0,
                     "schema": schema,
+                    "scope": "device",
+                    "provenance": "apple_tooling",
                     "metrics": metrics,
                 })
 

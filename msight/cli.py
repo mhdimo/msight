@@ -16,12 +16,14 @@ import urllib.request
 from typing import Any
 
 from .analyzer import analyze_trace, diff_traces
+from .apple_tooling import discover_apple_tools, import_metalperftrace_overview, inspect_gputrace_cli
 from .banner import print_banner, render_pipeline_bar
 from .check import run_correctness_check
 from .microbench import run_microbench
 from .server import serve_ui
+from .shader_static import analyze_metallib, analyze_msl_source
 from .telemetry import TELEMETRY_DYLIB, TelemetrySampler
-from .trace import export_perfetto, import_xctrace, load_trace
+from .trace import compress_trace_dir, export_perfetto, import_xctrace, load_trace
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DYLIB_PATH = os.path.join(PROJECT_ROOT, "native", "libmsight.dylib")
@@ -184,8 +186,13 @@ def cmd_record(args: argparse.Namespace) -> int:
     env["MSIGHT_NATIVE_STACKS"] = "1" if args.native_stacks else "0"
     if args.native_stacks:
         env["MSIGHT_NATIVE_HZ"] = str(int(args.native_hz))
+    env["MSIGHT_WALL_STACKS"] = "1" if getattr(args, "wall_stacks", False) else "0"
+    if getattr(args, "wall_stacks", False):
+        env["MSIGHT_WALL_HZ"] = str(int(args.wall_hz))
     if args.tag:
         env["MSIGHT_PROCESS_TAG"] = args.tag
+    if getattr(args, "adapter", None):
+        env["MSIGHT_ADAPTERS"] = args.adapter
 
     # Synchronized Python CPU call-stack sampler (for GPU idle bubble attribution!)
     if not args.no_py_stacks:
@@ -212,6 +219,8 @@ def cmd_record(args: argparse.Namespace) -> int:
         extras.append(f"py-stacks@{int(args.stack_hz)}Hz")
     if args.native_stacks:
         extras.append(f"native-stacks@{int(args.native_hz)}Hz")
+    if getattr(args, "wall_stacks", False):
+        extras.append(f"wall-stacks@{int(args.wall_hz)}Hz")
     if not args.no_telemetry:
         extras.append("hw-telemetry")
     if args.gputrace:
@@ -331,11 +340,17 @@ def _print_summary(trace_path: str, top_k: int = 20, as_json: bool = False) -> i
     print(f"  Submit->GPU Queue Lat  : {ov['queue_lat_avg_us']:9.1f} µs   (p95 {ov['queue_lat_p95_us']:.1f} µs)")
     print(f"  Sync Waits (CPU block) : {ov['sync_wait_count']:9d}      ({ov['sync_wait_total_ms']:.2f} ms total, avg {ov['sync_wait_avg_us']:.1f} µs)")
     deps = res.get("dependencies") or {}
+    sched = res.get("scheduling") or {}
     if deps:
         print(f"  Queue Depth (in-flight): avg {deps['avg_queue_depth']:4.2f} | max {deps['max_queue_depth']:2d} CBs "
               f"({deps['empty_queue_commits_pct']:.0f}% empty-queue commits · {deps['bottleneck_class']})")
-        if deps.get("event_signals") or deps.get("fence_updates"):
+        if deps.get("commit_to_sched_avg_us") is not None:
+            print(f"  Scheduling Breakdown   : commit->sched {deps['commit_to_sched_avg_us']:.1f} µs | "
+                  f"sched->gpu {deps.get('sched_to_gpu_avg_us') or 0.0:.1f} µs | "
+                  f"CB frag {sched.get('cb_fragmentation_pct', 0.0):.0f}% | corr CBs {sched.get('correlated_cb_count', 0)}")
+        if deps.get("event_signals") or deps.get("fence_updates") or deps.get("shared_event_ops"):
             print(f"  GPU Sync Primitives    : MTLEvent {deps['event_signals']} sig / {deps['event_waits']} wait | "
+                  f"SharedEv {deps.get('shared_event_ops', 0)} cpu | "
                   f"MTLFence {deps['fence_updates']} upd / {deps['fence_waits']} wait")
     print(f"  Idle Bubbles (>20 µs)  : {ov['bubble_count']:9d}      (p50 {ov['bubble_p50_us']:.1f} µs, p95 {ov['bubble_p95_us']:.1f} µs, max {ov['bubble_max_us']:.1f} µs)")
     print(f"  Live Metal VRAM Peak   : {ov['peak_dev_alloc_mb']:9.1f} MB   (Process RSS peak: {ov['peak_rss_mb']:.1f} MB)")
@@ -386,6 +401,13 @@ def _print_summary(trace_path: str, top_k: int = 20, as_json: bool = False) -> i
         for h in res["native_hotspots"][:8]:
             print(f"  {h['pct']:6.1f}% ({h['count']:4d}x)  {h['frame']}")
 
+    if res.get("off_cpu_hotspots"):
+        print("\n[4d] Off-CPU Blocked Native Stacks (Mach Wall-Clock: waitUntilCompleted / Locks / GIL)")
+        print(f"  {'Self %':>7} {'Incl %':>7} {'Samples':>8}  {'Blocked Native Frame (image:symbol)'}")
+        print("  " + "-" * 84)
+        for h in res["off_cpu_hotspots"][:10]:
+            print(f"  {h['self_pct']:6.1f}% {h['incl_pct']:6.1f}% {h['self_samples']:8d}  {h['frame']}")
+
     llm = res.get("llm") or {}
     if llm:
         rf = llm.get("roofline") or {}
@@ -406,9 +428,20 @@ def _print_summary(trace_path: str, top_k: int = 20, as_json: bool = False) -> i
             moe = llm["moe"]
             print(f"  MoE / Expert Kernels   : {moe['gpu_ms']:.3f} ms ({moe['pct_gpu']:.1f}% GPU, {moe['calls']} dispatches)")
         if rf.get("weighted_avg_bw_gbs") is not None:
-            print(f"  Measured Kernel BW     : weighted avg {rf['weighted_avg_bw_gbs']:.1f} GB/s ({rf['bw_efficiency_pct']:.1f}% of {rf['peak_bw_gbs']:.0f} GB/s ceiling, peak {rf['peak_measured_bw_gbs']:.1f} GB/s)")
+            print(f"  Bound-Buffer BW (Est.) : weighted avg {rf['weighted_avg_bw_gbs']:.1f} GB/s ({rf['bw_efficiency_pct']:.1f}% of {rf['peak_bw_gbs']:.0f} GB/s ceiling, peak {rf['peak_measured_bw_gbs']:.1f} GB/s · NOT DRAM counter)")
         if rf.get("theo_dense_toks_per_sec") is not None and rf.get("resident_vram_gb", 0) >= 0.5:
             print(f"  Dense BW Ceiling (ref) : {rf['resident_vram_gb']:.2f} GB VRAM / {rf['peak_bw_gbs']:.0f} GB/s = {rf['theo_dense_ms_per_tok']:.1f} ms/tok ({rf['theo_dense_toks_per_sec']:.1f} tok/s max dense)")
+        kv_s = llm.get("kv_cache") or {}
+        if kv_s.get("detected"):
+            print(f"  KV Cache Diagnostics   : peak util {kv_s.get('peak_utilization_pct')}% | labeled Metal KV bufs={kv_s.get('labeled_metal_buffers')} ({kv_s.get('labeled_metal_alloc_mb')} MB)")
+        sd_s = llm.get("speculative_decoding") or {}
+        if sd_s.get("detected"):
+            print(f"  Speculative Decoding   : acceptance {sd_s['acceptance_rate_pct']:.1f}% ({sd_s['accepted_tokens']}/{sd_s['draft_tokens']}) | mean len {sd_s['mean_acceptance_length']} | est speedup {sd_s.get('estimated_speedup_vs_target_only')}x")
+        mr_s = llm.get("moe_routing") or {}
+        if mr_s.get("detected"):
+            print(f"  MoE Expert Routing     : {mr_s['active_experts']} experts | max/mean imbalance {mr_s['max_to_mean_imbalance']}x (Gini {mr_s['gini_imbalance']})")
+        for qrow in (llm.get("quantization") or [])[:4]:
+            print(f"  Quant Roofline ({qrow['quant_format']:<5}) : {qrow['total_gpu_ms']:.2f} ms | {qrow['effective_logical_bw_gbs']:.1f} GB/s logical | {qrow['effective_tflops']:.3f} TFLOPS ({qrow['ops']} ops)")
 
     if res.get("hw_counters"):
         print(f"\n[5b] Imported Xcode GPU Hardware Counters ({ov.get('hw_counter_samples', 0)} rows)")
@@ -428,10 +461,13 @@ def _print_summary(trace_path: str, top_k: int = 20, as_json: bool = False) -> i
     health = res.get("health") or {}
     if health:
         cs_str = ", ".join(health.get("supported_counter_sets") or []) or "timestamp"
+        freq_mhz = f"{health['gpu_timestamp_freq_hz'] / 1e6:.0f} MHz" if health.get("gpu_timestamp_freq_hz") else "1 GHz"
+        pert_str = ", ".join(health.get("perturbation_modes") or []) or "none"
         print(f"\n[7] Instrumentation Health & Provenance")
-        print(f"  Exposed MTLCounterSets : {cs_str}  (stage_boundary={health.get('supports_stage_boundary')}, dispatch_boundary={health.get('supports_dispatch_boundary')})")
-        print(f"  Clock Drift / Drops    : drift {health.get('clock_drift_us', 0):.2f} µs | dropped_nat={health.get('nat_dropped_samples', 0)} | counter_err={health.get('counter_alloc_failures', 0)} | MSL_sources={health.get('shader_sources_captured', 0)}")
-        print("  Metric Provenance      : GPU timing/Sync/QueueDepth=HW Measured · Occ/Reg=Compiler · BW/SIMD=Estimated")
+        print(f"  Exposed MTLCounterSets : {cs_str}  (stage_boundary={health.get('supports_stage_boundary')}, dispatch_boundary={health.get('supports_dispatch_boundary')}, mtl4_heap={health.get('mtl4_counter_heap')})")
+        print(f"  Clock / Perturbation   : freq={freq_mhz} | anchors={health.get('clock_anchors_count', 0)} | drift={health.get('clock_drift_us', 0):.2f} µs | perturbation={pert_str}")
+        print(f"  Drops / Artifacts      : dropped_nat={health.get('nat_dropped_samples', 0)} | counter_err={health.get('counter_alloc_failures', 0)} | MSL_sources={health.get('shader_sources_captured', 0)} | PSO_refl={health.get('pso_reflections_captured', 0)}")
+        print("  Metric Provenance      : GPU timing/Blit=hardware · Sync/Queue/Allocs=measured · Occ/Reg=compiler · BoundBW/SIMD=estimated · L1/L2/ALU=apple_tooling|unsupported")
 
     print("")
     return 0
@@ -447,9 +483,14 @@ def cmd_diff(args: argparse.Namespace) -> int:
     aa = analyze_trace(ba)
     ab = analyze_trace(bb)
     diff = diff_traces(aa, ab)
+    from .inference import detect_regressions
+    thresh = float(getattr(args, "threshold", 10.0))
+    diff["regressions"] = detect_regressions(aa, ab, threshold_pct=thresh)
 
     if args.json:
         print(json.dumps({"a": aa["overview"], "b": ab["overview"], "diff": diff}, indent=2))
+        if getattr(args, "fail_on_regression", False) and diff["regressions"]["status"] == "REGRESSION":
+            return 2
         return 0
 
     na, nb = diff["name_a"], diff["name_b"]
@@ -471,10 +512,19 @@ def cmd_diff(args: argparse.Namespace) -> int:
             f"{c['a_calls']:9d} {c['b_calls']:9d}"
         )
 
+    reg = diff["regressions"]
+    print(f"\n[Regression Check: {reg['status']} (threshold ±{reg['threshold_pct']:.0f}%)]")
+    for r in reg.get("regressions") or ():
+        print(f"  [REGR] {r['metric']:<36} {r['baseline']} -> {r['candidate']} ({r['delta_pct']:+.1f}%)")
+    for imp in reg.get("improvements") or ():
+        print(f"  [IMPR] {imp['metric']:<36} {imp['baseline']} -> {imp['candidate']} ({imp['delta_pct']:+.1f}%)")
+
     print("\n[Root-Cause Summary]")
     for t in diff["takeaways"]:
         print(f"  • {t}")
     print("")
+    if getattr(args, "fail_on_regression", False) and reg["status"] == "REGRESSION":
+        return 2
     return 0
 
 
@@ -504,6 +554,8 @@ def cmd_ui(args: argparse.Namespace) -> int:
         host=args.host,
         port=args.port,
         open_browser=not args.no_open,
+        start_ms=getattr(args, "start_ms", None),
+        end_ms=getattr(args, "end_ms", None),
     )
     return 0
 
@@ -837,6 +889,49 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_inspect_shader(args: argparse.Namespace) -> int:
+    path = os.path.abspath(args.path)
+    if path.endswith(".metallib"):
+        res = analyze_metallib(path)
+    else:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            res = analyze_msl_source(f.read()) or {}
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    if path.endswith(".metallib"):
+        print(f"[msight inspect-shader] {res['path']} (triple={res.get('target_triple')}, symbols={res['symbol_count']}, provenance=static_analysis)")
+        for kname, km in list(res.get("kernels", {}).items())[:30]:
+            print(
+                f"  {kname:<36} insts={km['air_instruction_count']:4d}  fma={km['fma_ops']:3d}  "
+                f"dev_ld/st={km['device_loads']}/{km['device_stores']}  tg_ld/st={km['threadgroup_loads']}/{km['threadgroup_stores']}  "
+                f"bar={km['barriers']}  simd={km['simd_collective_ops']}  mat={km['simdgroup_matrix_ops']}"
+            )
+    else:
+        print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_compress(args: argparse.Namespace) -> int:
+    out_files = compress_trace_dir(args.trace, codec=args.codec, remove_raw=args.remove_raw)
+    print(f"[msight compress] Compressed {len(out_files)} file(s) using {args.codec}:")
+    for p in out_files:
+        sz_kb = os.path.getsize(p) / 1024.0
+        print(f"  {p} ({sz_kb:.1f} KB)")
+    return 0
+
+
+def cmd_apple_tools(args: argparse.Namespace) -> int:
+    if args.gputrace:
+        res = inspect_gputrace_cli(args.gputrace)
+    elif args.atrc:
+        res = import_metalperftrace_overview(args.atrc)
+    else:
+        res = discover_apple_tools()
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="msight",
@@ -867,6 +962,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--stack-hz", type=float, default=250.0, help="Python stack sampling frequency in Hz (default 250)")
     sp.add_argument("--native-stacks", action="store_true", help="Enable continuous SIGPROF native C/C++/Rust/Swift CPU stack sampling + commit callsites")
     sp.add_argument("--native-hz", type=int, default=100, help="Continuous native stack sampling frequency in Hz (default 100, range 10-500)")
+    sp.add_argument("--wall-stacks", action="store_true", help="Enable safe Mach wall-clock sampler to capture off-CPU blocked stacks (waitUntilCompleted, locks, GIL)")
+    sp.add_argument("--wall-hz", type=int, default=50, help="Mach wall-clock sampling frequency in Hz (default 50, range 5-200)")
+    sp.add_argument("--adapter", default=None, help="Comma-separated optional framework adapters (vllm_metal,mlx,torch_mps)")
     sp.add_argument("--no-telemetry", action="store_true", help="Disable unprivileged IOKit IOAccelerator GPU telemetry")
     sp.add_argument("--gputrace", default=None, help="Trigger an Xcode .gputrace capture for private shader ALU/memory/occupancy counters")
     sp.add_argument("--gputrace-skip", type=int, default=0, help="Skip N command buffers before starting .gputrace capture")
@@ -892,8 +990,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_summary)
 
     sp = sub.add_parser("diff", help="Head-to-head comparison of two Metal traces (e.g. vllm-metal vs splash)")
-    sp.add_argument("trace_a", help="First trace (e.g. vllm-metal)")
-    sp.add_argument("trace_b", help="Second trace (e.g. splash)")
+    sp.add_argument("trace_a", help="First trace (baseline)")
+    sp.add_argument("trace_b", help="Second trace (candidate)")
+    sp.add_argument("--threshold", type=float, default=10.0, help="Regression/improvement threshold %% (default 10)")
+    sp.add_argument("--fail-on-regression", action="store_true", help="Exit with status 2 if regressions are detected (for CI)")
     sp.add_argument("--json", action="store_true", help="Output raw JSON")
     sp.set_defaults(func=cmd_diff)
 
@@ -941,8 +1041,26 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("trace_b", nargs="?", default=None, help="Optional second trace for side-by-side comparison")
     sp.add_argument("--host", default="127.0.0.1")
     sp.add_argument("--port", type=int, default=8765)
+    sp.add_argument("--start-ms", type=float, default=None, help="Load only events at or after offset ms from trace start")
+    sp.add_argument("--end-ms", type=float, default=None, help="Load only events at or before offset ms from trace start")
     sp.add_argument("--no-open", action="store_true", help="Do not auto-open browser")
     sp.set_defaults(func=cmd_ui)
+
+    sp = sub.add_parser("inspect-shader", help="Offline static AIR / MSL inspection of a .metallib or .metal shader (provenance: static_analysis)")
+    sp.add_argument("path", help="Path to .metallib or .metal file")
+    sp.add_argument("--json", action="store_true", help="Output JSON")
+    sp.set_defaults(func=cmd_inspect_shader)
+
+    sp = sub.add_parser("compress", help="Compress trace .jsonl files using zstd (Python 3.14+) or gzip")
+    sp.add_argument("trace", help="Trace directory")
+    sp.add_argument("--codec", choices=["zstd", "gzip"], default="zstd")
+    sp.add_argument("--remove-raw", action="store_true", help="Remove raw .jsonl after compression")
+    sp.set_defaults(func=cmd_compress)
+
+    sp = sub.add_parser("apple-tools", help="Discover available Apple CLI tooling or inspect .gputrace/.atrc via official CLI")
+    sp.add_argument("--gputrace", default=None, help="Inspect a .gputrace via Apple gpudebug CLI")
+    sp.add_argument("--atrc", default=None, help="Import a metalperftrace .atrc overview via official JSON CLI")
+    sp.set_defaults(func=cmd_apple_tools)
 
     sp = sub.add_parser("demo", help="Run built-in native Metal A/B benchmark (naive vs fused/pipelined) with zero model downloads")
     sp.add_argument("-o", "--output", default="traces/demo", help="Output directory for demo traces")

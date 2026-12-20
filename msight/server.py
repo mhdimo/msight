@@ -18,21 +18,33 @@ from .trace import load_trace
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
 
+def _load_windowed(trace_path: str, start_ms: float | None, end_ms: float | None):
+    if start_ms is None and end_ms is None:
+        return load_trace(trace_path)
+    probe = load_trace(trace_path)
+    t0 = probe.t0_ns
+    s_ns = t0 + int(start_ms * 1e6) if start_ms is not None else None
+    e_ns = t0 + int(end_ms * 1e6) if end_ms is not None else None
+    return load_trace(trace_path, start_ns=s_ns, end_ns=e_ns)
+
+
 def serve_ui(
     trace_a_path: str,
     trace_b_path: str | None = None,
     host: str = "127.0.0.1",
     port: int = 8765,
     open_browser: bool = True,
+    start_ms: float | None = None,
+    end_ms: float | None = None,
 ) -> None:
-    bundle_a = load_trace(trace_a_path)
+    bundle_a = _load_windowed(trace_a_path, start_ms, end_ms)
     analysis_a = analyze_trace(bundle_a)
     payload_a = build_ui_payload(bundle_a, analysis_a)
 
     payload_b: dict[str, Any] | None = None
     diff_data: dict[str, Any] | None = None
     if trace_b_path:
-        bundle_b = load_trace(trace_b_path)
+        bundle_b = _load_windowed(trace_b_path, start_ms, end_ms)
         analysis_b = analyze_trace(bundle_b)
         payload_b = build_ui_payload(bundle_b, analysis_b)
         diff_data = diff_traces(analysis_a, analysis_b)
