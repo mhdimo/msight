@@ -753,15 +753,25 @@ def _analyze_llm_inference(
     steps: list[dict[str, Any]] = []
     step_source = "none"
 
-    # Preferred: exact token timestamps from msight bench ("t":"tok") grouped by req_idx
+    # Preferred: exact token timestamps from msight bench ("t":"tok") grouped per (run_id, req_idx)
     if len(bundle.tokens) >= 2:
-        by_req: dict[int, list[int]] = defaultdict(list)
+        streams: list[list[int]] = []
+        cur_by_key: dict[tuple[int, int], list[int]] = {}
         for tk in bundle.tokens:
             ts = int(tk.get("ts_ns", 0))
-            if ts > 0:
-                by_req[int(tk.get("req_idx", 0))].append(ts)
-        # Pick the longest request stream for clean sequential ITL waterfall
-        best_req = max(by_req.items(), key=lambda kv: len(kv[1]))[1]
+            if ts <= 0:
+                continue
+            key = (int(tk.get("run_id", 0)), int(tk.get("req_idx", 0)))
+            tok_i = int(tk.get("tok_idx", 0))
+            # Start a fresh stream whenever tok_idx resets to 0 (handles multi-bench traces cleanly)
+            if tok_i == 0 or key not in cur_by_key:
+                new_stream: list[int] = [ts]
+                streams.append(new_stream)
+                cur_by_key[key] = new_stream
+            else:
+                cur_by_key[key].append(ts)
+
+        best_req = max(streams, key=len) if streams else []
         best_req.sort()
         if len(best_req) >= 2:
             step_source = "token_stream"

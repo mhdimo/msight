@@ -59,6 +59,24 @@ def _control_file_for_trace(trace_dir: str) -> str:
     return os.path.join(os.path.abspath(trace_dir), ".msight_control")
 
 
+def _pid_file_for_trace(trace_dir: str) -> str:
+    return os.path.join(os.path.abspath(trace_dir), ".msight_pid")
+
+
+def _check_active_recorder(out_dir: str) -> int | None:
+    pf = _pid_file_for_trace(out_dir)
+    if not os.path.isfile(pf):
+        return None
+    try:
+        pid = int(open(pf, "r", encoding="utf-8").read().strip())
+        if pid > 0 and pid != os.getpid():
+            os.kill(pid, 0)
+            return pid
+    except (ValueError, ProcessLookupError, PermissionError, OSError):
+        pass
+    return None
+
+
 def cmd_build(args: argparse.Namespace) -> int:
     path = ensure_native_built(force=True)
     print(f"[msight] Built {path} and {TELEMETRY_DYLIB}")
@@ -74,9 +92,20 @@ def cmd_record(args: argparse.Namespace) -> int:
         return 2
 
     out_dir = os.path.abspath(args.output)
+    active_pid = _check_active_recorder(out_dir)
+    if active_pid is not None:
+        print(
+            f"[msight] Error: another `msight record` process (PID {active_pid}) is already recording to {out_dir}.\n"
+            f"         Stop it first (`kill {active_pid}` or Ctrl+C its terminal) or pass a different `-o <dir>`.",
+            file=sys.stderr,
+        )
+        return 1
+
     if os.path.exists(out_dir) and not args.append:
         shutil.rmtree(out_dir)
     os.makedirs(out_dir, exist_ok=True)
+    with open(_pid_file_for_trace(out_dir), "w", encoding="utf-8") as f:
+        f.write(f"{os.getpid()}\n")
 
     if args.backend == "xctrace":
         trace_file = os.path.join(out_dir, "capture.trace")
@@ -194,6 +223,12 @@ def cmd_record(args: argparse.Namespace) -> int:
     finally:
         if telem is not None:
             telem.stop()
+        try:
+            pf = _pid_file_for_trace(out_dir)
+            if os.path.isfile(pf):
+                os.remove(pf)
+        except OSError:
+            pass
 
     print(f"[msight] Trace saved to {out_dir}", file=sys.stderr)
     if args.summary:
@@ -545,6 +580,12 @@ def cmd_bench(args: argparse.Namespace) -> int:
         _send_streaming_completion(args.url, model, "Say hi.", 8, -1)
 
     ctrl_file = _control_file_for_trace(args.trace) if args.trace else None
+    pre_trace_bytes = 0
+    if args.trace and os.path.isdir(args.trace):
+        for fn in os.listdir(args.trace):
+            if fn.startswith("pid_") and fn.endswith(".jsonl"):
+                pre_trace_bytes += os.path.getsize(os.path.join(args.trace, fn))
+
     if ctrl_file:
         with open(ctrl_file, "w", encoding="utf-8") as f:
             f.write("1\n")
@@ -562,7 +603,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
     bench_end = clock_uptime_ns()
 
     if ctrl_file:
-        time.sleep(0.08)
+        time.sleep(0.12)
         with open(ctrl_file, "w", encoding="utf-8") as f:
             f.write("0\n")
 
@@ -572,6 +613,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 "t": "range",
                 "pid": 0,
                 "tid": 0,
+                "run_id": bench_start,
                 "name": f"bench ({args.requests} reqs, c={args.concurrency})",
                 "cat": "bench",
                 "start_ns": bench_start,
@@ -582,6 +624,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
                     "t": "range",
                     "pid": 0,
                     "tid": r["req_idx"] + 1,
+                    "run_id": bench_start,
                     "name": f"req#{r['req_idx']} prefill (TTFT)",
                     "cat": "prefill",
                     "start_ns": r["start_ns"],
@@ -591,6 +634,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
                     "t": "range",
                     "pid": 0,
                     "tid": r["req_idx"] + 1,
+                    "run_id": bench_start,
                     "name": f"req#{r['req_idx']} decode ({r['tokens']} chunks)",
                     "cat": "decode",
                     "start_ns": r["first_ns"],
@@ -599,10 +643,23 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 for ti, ts_tok in enumerate(r.get("tok_timestamps") or ()):
                     mf.write(json.dumps({
                         "t": "tok",
+                        "run_id": bench_start,
                         "req_idx": r["req_idx"],
                         "tok_idx": ti,
                         "ts_ns": ts_tok,
                     }) + "\n")
+
+        post_trace_bytes = 0
+        for fn in os.listdir(args.trace):
+            if fn.startswith("pid_") and fn.endswith(".jsonl"):
+                post_trace_bytes += os.path.getsize(os.path.join(args.trace, fn))
+        if post_trace_bytes <= pre_trace_bytes:
+            print(
+                f"\n[msight bench] WARNING: 0 new GPU trace bytes were written to {args.trace}!\n"
+                f"  The server answering {args.url} is likely NOT the process launched with `msight record -o {args.trace}`\n"
+                f"  (e.g., an older server is still bound to that port, or the binary is hardened-signed — use `--backend xctrace`).",
+                file=sys.stderr,
+            )
 
     total_sec = (bench_end - bench_start) / 1e9
     total_toks = sum(r["tokens"] for r in results)

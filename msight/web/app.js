@@ -417,16 +417,16 @@ function renderKernelTable(p) {
  * ============================================================================ */
 
 const LANES = [
-  { id: "ranges", group: "MARKERS", label: "NVTX / Bench", y: 26, h: 28 },
-  { id: "cbs", group: "GPU", label: "CmdBuffers", y: 60, h: 42 },
-  { id: "encs", group: "GPU", label: "Compute / Blit", y: 108, h: 78 },
-  { id: "bubbles", group: "GPU", label: "Idle Bubbles", y: 192, h: 36 },
-  { id: "cpu", group: "CPU", label: "Encode & Sync", y: 234, h: 42 },
-  { id: "stacks", group: "CPU", label: "Stack Samples", y: 282, h: 38 },
-  { id: "vram", group: "HW", label: "VRAM & Util", y: 326, h: 102 },
+  { id: "ranges", group: "MARKERS", label: "NVTX / Bench", y: 26, h: 34 },
+  { id: "cbs", group: "GPU", label: "CmdBuffers", y: 66, h: 42 },
+  { id: "encs", group: "GPU", label: "Compute / Blit", y: 114, h: 78 },
+  { id: "bubbles", group: "GPU", label: "Idle Bubbles", y: 198, h: 36 },
+  { id: "cpu", group: "CPU", label: "Encode & Sync", y: 240, h: 42 },
+  { id: "stacks", group: "CPU", label: "Stack Samples", y: 288, h: 38 },
+  { id: "vram", group: "HW", label: "VRAM & Util", y: 332, h: 102 },
 ];
 const LABEL_W = 156;
-const CANVAS_H = 440;
+const CANVAS_H = 446;
 
 function drawTimeline() {
   const p = activePayload();
