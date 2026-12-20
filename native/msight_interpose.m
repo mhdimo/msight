@@ -186,6 +186,7 @@ static void live_buf_remove(uint64_t buf_id) {
 }
 
 static void dump_preexisting_live_buffers(void);
+static void start_native_stack_sampler(void);
 
 /* Programmatic Xcode .gputrace capture state */
 static int g_gputrace_skip_cbs = 0;
@@ -238,9 +239,14 @@ static inline bool is_capturing(void) {
         check_control_file_if_needed();
     }
     bool en = atomic_load_explicit(&g_capture_enabled, memory_order_relaxed);
-    if (en && !atomic_load_explicit(&g_resident_dumped, memory_order_relaxed)) {
-        if (!atomic_exchange(&g_resident_dumped, true)) {
-            dump_preexisting_live_buffers();
+    if (en) {
+        if (!atomic_load_explicit(&g_resident_dumped, memory_order_relaxed)) {
+            if (!atomic_exchange(&g_resident_dumped, true)) {
+                dump_preexisting_live_buffers();
+            }
+        }
+        if (atomic_load_explicit(&g_native_stacks, memory_order_relaxed)) {
+            start_native_stack_sampler();
         }
     }
     return en;
@@ -2891,6 +2897,17 @@ static void drain_native_stack_ring(void) {
     }
 }
 
+static void arm_prof_timer(bool enable) {
+    struct itimerval it;
+    memset(&it, 0, sizeof(it));
+    if (enable) {
+        int usec = 1000000 / (g_nat_hz > 10 ? g_nat_hz : 100);
+        it.it_interval.tv_usec = usec;
+        it.it_value.tv_usec = usec;
+    }
+    setitimer(ITIMER_PROF, &it, NULL);
+}
+
 static void *native_stack_consumer_main(void *arg) {
     (void)arg;
     /* Block SIGPROF on the consumer thread itself so it doesn't sample itself */
@@ -2899,15 +2916,23 @@ static void *native_stack_consumer_main(void *arg) {
     sigaddset(&set, SIGPROF);
     pthread_sigmask(SIG_BLOCK, &set, NULL);
 
+    bool timerArmed = true;
     while (!atomic_load_explicit(&g_shutdown, memory_order_relaxed)) {
+        bool want = atomic_load_explicit(&g_capture_enabled, memory_order_relaxed);
+        if (want != timerArmed) {
+            arm_prof_timer(want);
+            timerArmed = want;
+        }
         drain_native_stack_ring();
         usleep(20000); /* 20 ms */
     }
+    arm_prof_timer(false);
     drain_native_stack_ring();
     return NULL;
 }
 
 static void start_native_stack_sampler(void) {
+    if (atomic_load_explicit(&g_nat_sampler_running, memory_order_relaxed)) return;
     if (atomic_exchange(&g_nat_sampler_running, true)) return;
     for (int i = 0; i < NAT_RING_CAP; i++) {
         atomic_store_explicit(&g_nat_ring[i].ready, 0, memory_order_relaxed);
@@ -2915,28 +2940,19 @@ static void start_native_stack_sampler(void) {
     atomic_store_explicit(&g_nat_write_idx, 0, memory_order_relaxed);
     atomic_store_explicit(&g_nat_read_idx, 0, memory_order_relaxed);
 
-    pthread_create(&g_nat_thread, NULL, native_stack_consumer_main, NULL);
-
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = handle_sigprof;
     sa.sa_flags = SA_RESTART;
     sigaction(SIGPROF, &sa, NULL);
 
-    int usec = 1000000 / (g_nat_hz > 10 ? g_nat_hz : 100);
-    struct itimerval it;
-    it.it_interval.tv_sec = 0;
-    it.it_interval.tv_usec = usec;
-    it.it_value.tv_sec = 0;
-    it.it_value.tv_usec = usec;
-    setitimer(ITIMER_PROF, &it, NULL);
+    pthread_create(&g_nat_thread, NULL, native_stack_consumer_main, NULL);
+    arm_prof_timer(true);
 }
 
 static void stop_native_stack_sampler(void) {
     if (!atomic_exchange(&g_nat_sampler_running, false)) return;
-    struct itimerval it;
-    memset(&it, 0, sizeof(it));
-    setitimer(ITIMER_PROF, &it, NULL);
+    arm_prof_timer(false);
     pthread_join(g_nat_thread, NULL);
 }
 
@@ -2954,7 +2970,24 @@ static void handle_sigusr2(int sig) {
     atomic_store_explicit(&g_capture_enabled, false, memory_order_relaxed);
 }
 
+static void before_fork(void) {
+    /* Disarm ITIMER_PROF before fork so forked/exec'd children never inherit an armed SIGPROF timer */
+    if (atomic_load_explicit(&g_nat_sampler_running, memory_order_relaxed)) {
+        arm_prof_timer(false);
+    }
+}
+
+static void after_fork_parent(void) {
+    if (atomic_load_explicit(&g_nat_sampler_running, memory_order_relaxed) &&
+        atomic_load_explicit(&g_capture_enabled, memory_order_relaxed)) {
+        arm_prof_timer(true);
+    }
+}
+
 static void after_fork_child(void) {
+    /* Keep ITIMER_PROF disarmed & do NOT spawn threads in child (child may immediately execve!).
+     * If a forked child later runs Metal while capturing, is_capturing() starts the sampler lazily. */
+    arm_prof_timer(false);
     g_trace_fp = NULL;
     g_active_sample_buf = nil;
     g_active_sample_cursor = 0;
@@ -2964,9 +2997,6 @@ static void after_fork_child(void) {
     atomic_store(&g_inflight_cbs, 0);
     atomic_store(&g_resident_dumped, false);
     atomic_store(&g_nat_sampler_running, false);
-    if (atomic_load_explicit(&g_native_stacks, memory_order_relaxed)) {
-        start_native_stack_sampler();
-    }
 }
 
 static void write_metadata_header(id<MTLDevice> dev) {
@@ -3069,7 +3099,7 @@ static void msight_init(void) {
         g_gputrace_state = 1;
     }
 
-    pthread_atfork(NULL, NULL, after_fork_child);
+    pthread_atfork(before_fork, after_fork_parent, after_fork_child);
     signal(SIGUSR1, handle_sigusr1);
     signal(SIGUSR2, handle_sigusr2);
 
@@ -3134,7 +3164,8 @@ static void msight_init(void) {
         tl_internal_depth--;
     }
 
-    if (atomic_load_explicit(&g_native_stacks, memory_order_relaxed)) {
+    if (atomic_load_explicit(&g_native_stacks, memory_order_relaxed) &&
+        atomic_load_explicit(&g_capture_enabled, memory_order_relaxed)) {
         start_native_stack_sampler();
     }
 }
