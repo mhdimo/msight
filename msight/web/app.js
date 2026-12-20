@@ -1,20 +1,20 @@
 /* msight — Nsight-style Desktop Workstation Timeline & Kernel Inspector */
 
-/* Muted engineering Gantt palette (matches desktop profiler aesthetics, zero neon) */
+/* Apple Xcode Instruments / Metal System Trace refined color palette */
 const NSIGHT_CAT_COLORS = {
-  "GEMM / Linear": "#4b8b3b",
-  "Quantized MatMul": "#2f8f83",
-  "Attention / KV": "#8c6bb1",
-  "Norm (RMS/Layer)": "#c78d2a",
-  "RoPE / PosEmb": "#b85d8e",
-  "Activation": "#5a9a5a",
-  "Softmax / Sample": "#c97438",
-  "Reduction": "#4e8ca3",
-  "Memory / Copy": "#c04b4b",
-  "Quant / Cast": "#839c38",
-  "Elementwise": "#5c7499",
-  "Blit / DMA": "#b5485d",
-  "Other / RNG": "#6e6e6e",
+  "GEMM / Linear": "#64d2ff",
+  "Quantized MatMul": "#30d158",
+  "Attention / KV": "#bf5af2",
+  "Norm (RMS/Layer)": "#ffd60a",
+  "RoPE / PosEmb": "#ff375f",
+  "Activation": "#5ac8fa",
+  "Softmax / Sample": "#ff9f0a",
+  "Reduction": "#66d4cf",
+  "Memory / Copy": "#ff453a",
+  "Quant / Cast": "#a8e05f",
+  "Elementwise": "#8e8e93",
+  "Blit / DMA": "#ff6961",
+  "Other / RNG": "#636366",
 };
 
 function catColor(cat, fallback) {
@@ -172,7 +172,7 @@ function renderKPIs(p) {
   const idlePct = Math.max(0, 100 - ov.gpu_util_span_pct);
   const cpuPct = ov.gpu_span_ms > 0 ? (100 * ov.cpu_starved_ms) / ov.gpu_span_ms : 0;
   const drvPct = Math.max(0, idlePct - cpuPct);
-  const utilCol = ov.gpu_util_span_pct >= 75 ? "#76b900" : ov.gpu_util_span_pct >= 45 ? "#d49b2a" : "#d45252";
+  const utilCol = ov.gpu_util_span_pct >= 75 ? "#30d158" : ov.gpu_util_span_pct >= 45 ? "#ff9f0a" : "#ff453a";
 
   const hwSub =
     ov.hw_dev_util_avg_pct !== null && ov.hw_dev_util_avg_pct !== undefined
@@ -186,15 +186,15 @@ function renderKPIs(p) {
       color: utilCol,
       sub: hwSub,
       bar: [
-        { pct: ov.gpu_util_span_pct, color: "#76b900" },
-        { pct: cpuPct, color: "#c04b4b" },
-        { pct: drvPct, color: "#c78d2a" },
+        { pct: ov.gpu_util_span_pct, color: "#30d158" },
+        { pct: cpuPct, color: "#ff453a" },
+        { pct: drvPct, color: "#ff9f0a" },
       ],
     },
     {
       label: "GPU Idle Bubbles",
       val: fmtMs(ov.gpu_idle_ms),
-      color: idlePct >= 25 ? "#d45252" : "#e6e6e6",
+      color: idlePct >= 25 ? "#ff453a" : "#f5f5f7",
       sub: `CPU-starved ${fmtMs(ov.cpu_starved_ms)} · Max ${fmtUs(ov.bubble_max_us)}`,
     },
     {
@@ -450,50 +450,50 @@ function drawTimeline() {
 
   STATE.hitBoxes = [];
 
-  // Flat dark graphite background
-  ctx.fillStyle = "#161616";
+  // Flat Apple dark well background
+  ctx.fillStyle = "#161618";
   ctx.fillRect(0, 0, W, H);
 
   // Left row tree header + alternating lane strips
   for (let i = 0; i < LANES.length; i++) {
     const ln = LANES[i];
-    ctx.fillStyle = i % 2 === 0 ? "#1b1b1b" : "#171717";
+    ctx.fillStyle = i % 2 === 0 ? "#1b1b1d" : "#171719";
     ctx.fillRect(LABEL_W, ln.y, plotW + 6, ln.h);
 
-    ctx.fillStyle = "#232323";
+    ctx.fillStyle = "#242426";
     ctx.fillRect(0, ln.y, LABEL_W, ln.h);
 
-    ctx.strokeStyle = "#2e2e2e";
+    ctx.strokeStyle = "rgba(255,255,255,0.06)";
     ctx.beginPath();
     ctx.moveTo(0, ln.y + ln.h + 0.5);
     ctx.lineTo(W, ln.y + ln.h + 0.5);
     ctx.stroke();
 
-    // Group indicator bar on far left
-    const gCol = ln.group === "GPU" ? "#76b900" : ln.group === "CPU" ? "#4e8ca3" : ln.group === "HW" ? "#9a7bb8" : "#c78d2a";
+    // Subtle Apple Instruments track group accent
+    const gCol = ln.group === "GPU" ? "#30d158" : ln.group === "CPU" ? "#64d2ff" : ln.group === "HW" ? "#bf5af2" : "#ff9f0a";
     ctx.fillStyle = gCol;
-    ctx.fillRect(0, ln.y, 3, ln.h);
+    ctx.fillRect(0, ln.y + 4, 2.5, ln.h - 8);
 
-    ctx.font = "600 10px ui-monospace, monospace";
-    ctx.fillStyle = "#777";
-    ctx.fillText(ln.group, 9, ln.y + 13);
+    ctx.font = "600 9.5px -apple-system, sans-serif";
+    ctx.fillStyle = "#8e8e93";
+    ctx.fillText(ln.group, 10, ln.y + 13);
 
-    ctx.font = "600 11px -apple-system, sans-serif";
-    ctx.fillStyle = "#cccccc";
-    ctx.fillText(ln.label, 9, ln.y + Math.min(ln.h - 7, 27));
+    ctx.font = "500 11.5px -apple-system, sans-serif";
+    ctx.fillStyle = "#e5e5ea";
+    ctx.fillText(ln.label, 10, ln.y + Math.min(ln.h - 7, 27));
   }
 
   // Vertical divider between tree panel & timeline plot
-  ctx.strokeStyle = "#3e3e3e";
+  ctx.strokeStyle = "rgba(255,255,255,0.1)";
   ctx.beginPath();
   ctx.moveTo(LABEL_W + 0.5, 0);
   ctx.lineTo(LABEL_W + 0.5, H);
   ctx.stroke();
 
   // Time Ruler
-  ctx.fillStyle = "#262626";
+  ctx.fillStyle = "#2a2a2c";
   ctx.fillRect(0, 0, W, 25);
-  ctx.strokeStyle = "#3e3e3e";
+  ctx.strokeStyle = "rgba(255,255,255,0.1)";
   ctx.beginPath();
   ctx.moveTo(0, 25.5);
   ctx.lineTo(W, 25.5);
@@ -569,9 +569,9 @@ function drawTimeline() {
       ctx.lineTo(x1, cbLane.y + cbLane.h / 2);
       ctx.stroke();
     }
-    ctx.fillStyle = cb.mtl4 ? "#7b5ea7" : "#4f7c26";
+    ctx.fillStyle = cb.mtl4 ? "#bf5af2" : "#248a3d";
     ctx.fillRect(x1, cbLane.y + 6, w, cbLane.h - 12);
-    ctx.strokeStyle = cb.mtl4 ? "#a88bd1" : "#76b900";
+    ctx.strokeStyle = cb.mtl4 ? "#da8fff" : "#30d158";
     ctx.strokeRect(x1 + 0.5, cbLane.y + 6.5, Math.max(1, w - 1), cbLane.h - 13);
     if (w > 40) {
       ctx.fillStyle = "#f2f2f2";
@@ -619,7 +619,7 @@ function drawTimeline() {
     if (b.end_ms < vS || b.start_ms > vE) continue;
     const x1 = xOf(b.start_ms), x2 = xOf(b.end_ms);
     const w = Math.max(2.5, x2 - x1);
-    ctx.fillStyle = b.cause === "cpu_starved" ? "#b33f3f" : "#b88225";
+    ctx.fillStyle = b.cause === "cpu_starved" ? "#d9382e" : "#d98200";
     ctx.fillRect(x1, bLane.y + 5, w, bLane.h - 10);
     if (w > 44) {
       ctx.fillStyle = "#f5f5f5";
@@ -715,18 +715,18 @@ function drawTimeline() {
       }
     }
     if (started) {
-      ctx.strokeStyle = "#76b900";
+      ctx.strokeStyle = "#30d158";
       ctx.lineWidth = 1.6;
       ctx.stroke();
       ctx.lineWidth = 1;
     }
   }
 
-  ctx.font = "500 10px ui-monospace, monospace";
-  ctx.fillStyle = "#b394d6";
+  ctx.font = "500 10px SF Mono, ui-monospace, monospace";
+  ctx.fillStyle = "#da8fff";
   ctx.fillText(`Peak VRAM: ${maxVram.toFixed(1)} MB`, LABEL_W + 8, vLane.y + 13);
   if (telem.length > 0) {
-    ctx.fillStyle = "#8fd419";
+    ctx.fillStyle = "#30d158";
     ctx.fillText("IOKit HW Util (0-100%)", LABEL_W + 170, vLane.y + 13);
   }
 
@@ -977,9 +977,9 @@ function renderDiffView() {
       <div class="diff-bar-row">
         <div style="font-weight:700;font-family:var(--mono)">${esc(name)}</div>
         <div class="diff-bar-track" title="Active: ${fmtMs(ov.gpu_active_ms)} | CPU-Starved: ${fmtMs(ov.cpu_starved_ms)} | Driver: ${fmtMs(ov.driver_gap_ms)}">
-          <div style="width:${actW}%;background:#76b900"></div>
-          <div style="width:${cpuW}%;background:#c04b4b"></div>
-          <div style="width:${drvW}%;background:#c78d2a"></div>
+          <div style="width:${actW}%;background:#30d158"></div>
+          <div style="width:${cpuW}%;background:#ff453a"></div>
+          <div style="width:${drvW}%;background:#ff9f0a"></div>
         </div>
         <div style="font-family:var(--mono);font-size:11px;text-align:right">${fmtMs(ov.gpu_span_ms)} (${ov.gpu_util_span_pct.toFixed(0)}% GPU)</div>
       </div>`;
@@ -987,7 +987,7 @@ function renderDiffView() {
   document.getElementById("diff-util-bars").innerHTML =
     barRow(d.name_a, oa) +
     barRow(d.name_b, ob) +
-    `<div class="mono-dim" style="margin-top:3px"><span style="color:#76b900">■</span> GPU Active &nbsp; <span style="color:#c04b4b">■</span> CPU-Starved Idle Bubble &nbsp; <span style="color:#c78d2a">■</span> Driver / Queue Gap</div>`;
+    `<div class="mono-dim" style="margin-top:3px"><span style="color:#30d158">●</span> GPU Active &nbsp; <span style="color:#ff453a">●</span> CPU-Starved Idle Bubble &nbsp; <span style="color:#ff9f0a">●</span> Driver / Queue Gap</div>`;
 
   const mt = document.getElementById("diff-metrics-table");
   mt.innerHTML = `
@@ -1062,12 +1062,12 @@ function renderDiffView() {
  * ============================================================================ */
 
 const MEM3D_COLORS = {
-  "Accel Structure": { top: "#c79a38", front: "#9e7724", side: "#755718", edge: "#e8be61" },
-  "MTLHeap Arena": { top: "#76b900", front: "#598c00", side: "#3e6300", edge: "#9de026" },
-  "Weights / Large": { top: "#4f8c66", front: "#3b6b4d", side: "#2a4f38", edge: "#73b88d" },
-  "KV / Medium": { top: "#8c6bb1", front: "#6b4f8c", side: "#4e3966", edge: "#b190d6" },
-  "Scratch / Transient": { top: "#c0564b", front: "#963f36", side: "#6e2c25", edge: "#e37b70" },
-  "Small / Fragmented": { top: "#6e7b85", front: "#525d66", side: "#3b434a", edge: "#93a2ad" },
+  "Accel Structure": { top: "#ffd60a", front: "#d1ae00", side: "#9e8300", edge: "#ffe666" },
+  "MTLHeap Arena": { top: "#30d158", front: "#24a845", side: "#197a32", edge: "#6ae68a" },
+  "Weights / Large": { top: "#64d2ff", front: "#3aa8d6", side: "#247ca1", edge: "#9ce3ff" },
+  "KV / Medium": { top: "#bf5af2", front: "#963ec4", side: "#6e2991", edge: "#da8fff" },
+  "Scratch / Transient": { top: "#ff453a", front: "#cc3229", side: "#99211a", edge: "#ff7a73" },
+  "Small / Fragmented": { top: "#8e8e93", front: "#6c6c70", side: "#4c4c50", edge: "#b5b5ba" },
 };
 
 const MEM3D = {
@@ -1226,9 +1226,9 @@ function drawMem3D() {
       : MEM3D.layout === "category"
       ? "X: Memory Class"
       : "X: Alloc Order";
-  drawAxis(ax, "#b8b8b8", xLabel);
-  drawAxis(ay, "#76b900", "Y: Size (log MB)");
-  drawAxis(az, "#9e7cc4", `Z: Lifetime (0..${fmtMs(spanMs)})`);
+  drawAxis(ax, "#aeaeb2", xLabel);
+  drawAxis(ay, "#30d158", "Y: Size (log MB)");
+  drawAxis(az, "#bf5af2", `Z: Lifetime (0..${fmtMs(spanMs)})`);
   ctx.lineWidth = 1;
 
   if (!blocks.length) {
