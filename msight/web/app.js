@@ -1,0 +1,1051 @@
+/* msight — Nsight-style Desktop Workstation Timeline & Kernel Inspector */
+
+/* Muted engineering Gantt palette (matches desktop profiler aesthetics, zero neon) */
+const NSIGHT_CAT_COLORS = {
+  "GEMM / Linear": "#4b8b3b",
+  "Quantized MatMul": "#2f8f83",
+  "Attention / KV": "#8c6bb1",
+  "Norm (RMS/Layer)": "#c78d2a",
+  "RoPE / PosEmb": "#b85d8e",
+  "Activation": "#5a9a5a",
+  "Softmax / Sample": "#c97438",
+  "Reduction": "#4e8ca3",
+  "Memory / Copy": "#c04b4b",
+  "Quant / Cast": "#839c38",
+  "Elementwise": "#5c7499",
+  "Blit / DMA": "#b5485d",
+  "Other / RNG": "#6e6e6e",
+};
+
+function catColor(cat, fallback) {
+  return NSIGHT_CAT_COLORS[cat] || fallback || "#6e6e6e";
+}
+
+let STATE = {
+  data: null,
+  activeView: "a",
+  activeDock: "kernels",
+  viewStartMs: 0,
+  viewEndMs: 1,
+  highlightKernel: "",
+  categoryFilter: "",
+  sortKey: "total_ms",
+  sortAsc: false,
+  dragging: false,
+  dragStartX: 0,
+  dragStartViewS: 0,
+  dragStartViewE: 0,
+  hoverX: null,
+  hitBoxes: [],
+};
+
+function fmtMs(v) {
+  if (v === null || v === undefined || Number.isNaN(v)) return "n/a";
+  if (Math.abs(v) >= 1000) return (v / 1000).toFixed(3) + " s";
+  if (Math.abs(v) >= 1) return v.toFixed(2) + " ms";
+  return (v * 1000).toFixed(1) + " µs";
+}
+
+function fmtUs(v) {
+  if (v === null || v === undefined || Number.isNaN(v)) return "n/a";
+  if (Math.abs(v) >= 1000) return (v / 1000).toFixed(2) + " ms";
+  return v.toFixed(1) + " µs";
+}
+
+function fmtInt(v) {
+  return Math.round(v || 0).toLocaleString();
+}
+
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function activePayload() {
+  if (!STATE.data) return null;
+  return STATE.activeView === "b" && STATE.data.trace_b
+    ? STATE.data.trace_b
+    : STATE.data.trace_a;
+}
+
+async function init() {
+  const res = await fetch("/api/data");
+  STATE.data = await res.json();
+  buildTabs();
+  STATE.activeView = STATE.data.diff ? "diff" : "a";
+  bindControls();
+  renderAll();
+}
+
+function buildTabs() {
+  const nav = document.getElementById("view-tabs");
+  nav.innerHTML = "";
+  const aName = STATE.data.trace_a.analysis.overview.name;
+  const items = [{ id: "a", label: `Trace A: ${aName}` }];
+  if (STATE.data.trace_b) {
+    const bName = STATE.data.trace_b.analysis.overview.name;
+    items.push({ id: "b", label: `Trace B: ${bName}` });
+    items.push({ id: "diff", label: "Compare (A vs B)" });
+  }
+  for (const it of items) {
+    const btn = document.createElement("button");
+    btn.className = "tab-btn";
+    btn.textContent = it.label;
+    btn.dataset.view = it.id;
+    btn.addEventListener("click", () => {
+      STATE.activeView = it.id;
+      STATE.highlightKernel = "";
+      STATE.categoryFilter = "";
+      resetZoom();
+      renderAll();
+    });
+    nav.appendChild(btn);
+  }
+}
+
+function resetZoom() {
+  const p = activePayload();
+  if (!p) return;
+  STATE.viewStartMs = 0;
+  STATE.viewEndMs = Math.max(0.05, p.timeline.span_ms);
+}
+
+function switchDock(dockId) {
+  STATE.activeDock = dockId;
+  for (const b of document.querySelectorAll(".dock-tab")) {
+    b.classList.toggle("active", b.dataset.dock === dockId);
+  }
+  for (const id of ["kernels", "diagnostics", "stacks", "categories"]) {
+    document.getElementById(`dock-${id}`).classList.toggle("hidden", id !== dockId);
+  }
+  document.getElementById("kernel-tools").classList.toggle("hidden", dockId !== "kernels");
+}
+
+function renderAll() {
+  for (const btn of document.querySelectorAll(".tab-btn")) {
+    btn.classList.toggle("active", btn.dataset.view === STATE.activeView);
+  }
+  const p = activePayload();
+  const ov = p.analysis.overview;
+  document.getElementById("trace-title").textContent = ov.name;
+  const mtlTag = ov.mtl4_cb_count > 0 ? " | Metal 4" : " | Metal 3";
+  document.getElementById("device-badge").textContent = ov.device + mtlTag;
+  document.getElementById("mode-badge").textContent =
+    ov.timing_precision === "exact_per_dispatch"
+      ? "HW Counters: Per-Dispatch"
+      : ov.has_hw_timestamps
+      ? "HW Counters: Per-Pass"
+      : "CB Timestamps";
+
+  const singleEl = document.getElementById("single-view");
+  const diffEl = document.getElementById("diff-view");
+
+  if (STATE.activeView === "diff" && STATE.data.diff) {
+    singleEl.classList.add("hidden");
+    diffEl.classList.remove("hidden");
+    renderDiffView();
+  } else {
+    diffEl.classList.add("hidden");
+    singleEl.classList.remove("hidden");
+    if (STATE.viewEndMs <= STATE.viewStartMs || STATE.viewEndMs > p.timeline.span_ms * 1.5) {
+      resetZoom();
+    }
+    renderKPIs(p);
+    renderDiagnostics(p);
+    renderCategories(p);
+    renderBubbleStacks(p);
+    renderKernelTable(p);
+    switchDock(STATE.activeDock);
+    drawTimeline();
+  }
+}
+
+function renderKPIs(p) {
+  const ov = p.analysis.overview;
+  const idlePct = Math.max(0, 100 - ov.gpu_util_span_pct);
+  const cpuPct = ov.gpu_span_ms > 0 ? (100 * ov.cpu_starved_ms) / ov.gpu_span_ms : 0;
+  const drvPct = Math.max(0, idlePct - cpuPct);
+  const utilCol = ov.gpu_util_span_pct >= 75 ? "#76b900" : ov.gpu_util_span_pct >= 45 ? "#d49b2a" : "#d45252";
+
+  const hwSub =
+    ov.hw_dev_util_avg_pct !== null && ov.hw_dev_util_avg_pct !== undefined
+      ? `IOKit HW Avg ${ov.hw_dev_util_avg_pct.toFixed(0)}% · Peak ${ov.hw_dev_util_peak_pct}%`
+      : `Active ${fmtMs(ov.gpu_active_ms)} / ${fmtMs(ov.gpu_span_ms)}`;
+
+  const cells = [
+    {
+      label: "GPU Utilization",
+      val: `${ov.gpu_util_span_pct.toFixed(1)}%`,
+      color: utilCol,
+      sub: hwSub,
+      bar: [
+        { pct: ov.gpu_util_span_pct, color: "#76b900" },
+        { pct: cpuPct, color: "#c04b4b" },
+        { pct: drvPct, color: "#c78d2a" },
+      ],
+    },
+    {
+      label: "GPU Idle Bubbles",
+      val: fmtMs(ov.gpu_idle_ms),
+      color: idlePct >= 25 ? "#d45252" : "#e6e6e6",
+      sub: `CPU-starved ${fmtMs(ov.cpu_starved_ms)} · Max ${fmtUs(ov.bubble_max_us)}`,
+    },
+    {
+      label: "Dispatches / CBs",
+      val: `${fmtInt(ov.dispatch_count)} / ${fmtInt(ov.cb_count)}`,
+      color: "#e6e6e6",
+      sub: `${ov.dispatches_per_cb.toFixed(1)} disp/CB · ${fmtInt(ov.dispatches_per_sec)} disp/s`,
+    },
+    {
+      label: "Peak Metal VRAM",
+      val: `${ov.peak_dev_alloc_mb.toFixed(1)} MB`,
+      color: "#e6e6e6",
+      sub: `RSS ${ov.peak_rss_mb.toFixed(0)} MB · ${ov.alloc_count} alloc / ${ov.free_count} free`,
+    },
+    {
+      label: "Queue Lat / Syncs",
+      val: fmtUs(ov.queue_lat_avg_us),
+      color: "#e6e6e6",
+      sub: `P95 ${fmtUs(ov.queue_lat_p95_us)} · Sync ${fmtMs(ov.sync_wait_total_ms)}`,
+    },
+  ];
+
+  document.getElementById("kpi-strip").innerHTML = cells
+    .map(
+      (c) => `
+    <div class="kpi-cell">
+      <div class="kpi-label">${esc(c.label)}</div>
+      <div class="kpi-val-row"><span class="kpi-value" style="color:${c.color}">${esc(c.val)}</span></div>
+      <div class="kpi-sub">${esc(c.sub)}</div>
+      ${
+        c.bar
+          ? `<div class="kpi-bar">${c.bar
+              .map((s) => `<div style="width:${Math.max(0, s.pct)}%;background:${s.color}"></div>`)
+              .join("")}</div>`
+          : ""
+      }
+    </div>`
+    )
+    .join("");
+}
+
+function renderDiagnostics(p) {
+  const el = document.getElementById("diagnostics-list");
+  const diags = p.analysis.diagnostics || [];
+  if (!diags.length) {
+    el.innerHTML = `<div class="mono-dim" style="padding:8px">No bottlenecks flagged.</div>`;
+    return;
+  }
+  el.innerHTML = diags
+    .map(
+      (d) => `
+    <div class="diag-card ${esc(d.severity)}">
+      <div class="diag-head">
+        <span>[${esc(d.severity).toUpperCase()}] ${esc(d.title)}</span>
+        <span class="diag-metric">${esc(d.metric)}</span>
+      </div>
+      <div class="diag-detail">${esc(d.detail)}</div>
+    </div>`
+    )
+    .join("");
+}
+
+function renderCategories(p) {
+  const cats = p.analysis.categories || [];
+  const bar = document.getElementById("cat-stacked-bar");
+  bar.innerHTML = cats
+    .map((c) => {
+      const col = catColor(c.category, c.color);
+      return `<div class="stacked-seg" data-cat="${esc(c.category)}" title="${esc(c.category)}: ${c.total_ms.toFixed(
+        2
+      )} ms (${c.pct_gpu.toFixed(1)}%)" style="width:${Math.max(0.4, c.pct_gpu)}%;background:${col}"></div>`;
+    })
+    .join("");
+
+  const wrap = document.getElementById("cat-table-wrap");
+  wrap.innerHTML = `
+    <table class="ns-table">
+      <thead><tr><th>Category</th><th class="num">Total GPU (ms)</th><th class="num">GPU (%)</th><th class="num">Instances</th><th class="num">Bound (GB)</th></tr></thead>
+      <tbody>
+        ${cats
+          .map((c) => {
+            const col = catColor(c.category, c.color);
+            return `
+          <tr data-cat="${esc(c.category)}" class="${STATE.categoryFilter === c.category ? "selected" : ""}">
+            <td><span class="cat-tag"><span class="swatch" style="background:${col}"></span>${esc(c.category)}</span></td>
+            <td class="num">${c.total_ms.toFixed(3)}</td>
+            <td class="num">${c.pct_gpu.toFixed(1)}%</td>
+            <td class="num">${fmtInt(c.calls)}</td>
+            <td class="num">${c.bound_gb.toFixed(2)}</td>
+          </tr>`;
+          })
+          .join("")}
+      </tbody>
+    </table>`;
+
+  const toggleCat = (cat) => {
+    STATE.categoryFilter = STATE.categoryFilter === cat ? "" : cat;
+    document.getElementById("kernel-filter").value = STATE.categoryFilter;
+    renderCategories(p);
+    renderKernelTable(p);
+    drawTimeline();
+  };
+  for (const el of wrap.querySelectorAll("tr[data-cat]")) el.addEventListener("click", () => toggleCat(el.dataset.cat));
+  for (const el of bar.querySelectorAll(".stacked-seg")) el.addEventListener("click", () => toggleCat(el.dataset.cat));
+}
+
+function renderBubbleStacks(p) {
+  const ov = p.analysis.overview;
+  const bh = p.analysis.bubble_hotspots || [];
+  const ch = p.analysis.cpu_hotspots || [];
+  const nh = p.analysis.native_hotspots || [];
+  const rows = bh.length ? bh : ch;
+
+  document.getElementById("stacks-meta").textContent = bh.length
+    ? `${ov.pystack_bubble_samples} Python stack samples captured INSIDE GPU idle bubbles (${ov.pystack_samples} total samples)`
+    : `${ov.pystack_samples} Python stack samples recorded (no samples landed inside idle bubbles)`;
+
+  let html = "";
+  if (rows.length) {
+    html += `
+      <table class="ns-table">
+        <thead>
+          <tr>
+            <th>Python Call-Stack Frame (file:line function)</th>
+            <th class="num">Self (%)</th>
+            <th class="num">Inclusive (%)</th>
+            <th class="num">Samples</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows
+            .map(
+              (h) => `
+            <tr>
+              <td style="font-family:var(--mono)">${esc(h.frame)}</td>
+              <td class="num" style="color:${h.self_pct >= 20 ? "#e06c6c" : "inherit"}">${h.self_pct.toFixed(1)}%</td>
+              <td class="num">${h.incl_pct.toFixed(1)}%</td>
+              <td class="num">${fmtInt(h.self_samples)}</td>
+            </tr>`
+            )
+            .join("")}
+        </tbody>
+      </table>`;
+  } else {
+    html += `<div class="mono-dim" style="padding:12px">No Python stack samples in this trace (enable default stack sampling when recording Python engines).</div>`;
+  }
+
+  if (nh.length) {
+    html += `
+      <div class="sub-bar" style="border-top:1px solid #333">Native C/C++/Rust Commit Callsites After CPU-Starved Gaps</div>
+      <table class="ns-table">
+        <thead><tr><th>Native Symbol</th><th class="num">Share (%)</th><th class="num">Count</th></tr></thead>
+        <tbody>
+          ${nh
+            .map(
+              (h) => `<tr><td style="font-family:var(--mono)">${esc(h.frame)}</td><td class="num">${h.pct.toFixed(1)}%</td><td class="num">${h.count}</td></tr>`
+            )
+            .join("")}
+        </tbody>
+      </table>`;
+  }
+  document.getElementById("stacks-table-wrap").innerHTML = html;
+}
+
+function renderKernelTable(p) {
+  const q = (document.getElementById("kernel-filter").value || "").trim().toLowerCase();
+  let rows = (p.analysis.kernels || []).filter((k) => {
+    if (!q) return true;
+    return k.name.toLowerCase().includes(q) || k.category.toLowerCase().includes(q);
+  });
+
+  rows.sort((a, b) => {
+    const va = a[STATE.sortKey] ?? -1;
+    const vb = b[STATE.sortKey] ?? -1;
+    if (typeof va === "string") return STATE.sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
+    return STATE.sortAsc ? va - vb : vb - va;
+  });
+
+  const tbody = document.getElementById("kernel-tbody");
+  tbody.innerHTML = rows
+    .slice(0, 300)
+    .map((k) => {
+      const sel = STATE.highlightKernel === k.name ? "selected" : "";
+      const bw = k.est_bw_gbs !== null && k.est_bw_gbs !== undefined ? k.est_bw_gbs.toFixed(1) : "—";
+      const est = k.exact ? "" : "*";
+      const col = catColor(k.category, k.color);
+      return `
+      <tr data-k="${esc(k.name)}" class="${sel}">
+        <td title="${esc(k.name)}"><span class="kernel-name">${esc(k.name)}</span></td>
+        <td><span class="cat-tag"><span class="swatch" style="background:${col}"></span>${esc(k.category)}</span></td>
+        <td class="num">${fmtInt(k.calls)}</td>
+        <td class="num">${k.total_ms.toFixed(3)}${est}</td>
+        <td class="num"><span class="pct-cell"><span>${k.pct_gpu.toFixed(1)}%</span><span class="mini-bar"><span class="mini-fill" style="width:${Math.min(100, k.pct_gpu)}%;background:${col}"></span></span></span></td>
+        <td class="num">${k.avg_us.toFixed(1)}</td>
+        <td class="num">${k.p95_us.toFixed(1)}</td>
+        <td class="num">${fmtInt(k.avg_threads)}</td>
+        <td class="num">${k.simd_eff_pct.toFixed(0)}%</td>
+        <td class="num">${bw}</td>
+      </tr>`;
+    })
+    .join("");
+
+  for (const tr of tbody.querySelectorAll("tr[data-k]")) {
+    tr.addEventListener("click", () => {
+      const kname = tr.dataset.k;
+      STATE.highlightKernel = STATE.highlightKernel === kname ? "" : kname;
+      document.getElementById("tl-search").value = STATE.highlightKernel;
+      renderKernelTable(p);
+      drawTimeline();
+    });
+  }
+}
+
+/* ============================================================================
+ * Nsight Systems Style 7-Track Canvas Timeline
+ * ============================================================================ */
+
+const LANES = [
+  { id: "ranges", group: "MARKERS", label: "NVTX / Bench", y: 26, h: 28 },
+  { id: "cbs", group: "GPU", label: "CmdBuffers", y: 60, h: 42 },
+  { id: "encs", group: "GPU", label: "Compute / Blit", y: 108, h: 78 },
+  { id: "bubbles", group: "GPU", label: "Idle Bubbles", y: 192, h: 36 },
+  { id: "cpu", group: "CPU", label: "Encode & Sync", y: 234, h: 42 },
+  { id: "stacks", group: "CPU", label: "Stack Samples", y: 282, h: 38 },
+  { id: "vram", group: "HW", label: "VRAM & Util", y: 326, h: 102 },
+];
+const LABEL_W = 156;
+const CANVAS_H = 440;
+
+function drawTimeline() {
+  const p = activePayload();
+  if (!p) return;
+  const canvas = document.getElementById("timeline-canvas");
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0) return;
+
+  canvas.width = Math.floor(rect.width * dpr);
+  canvas.height = Math.floor(CANVAS_H * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+
+  const W = rect.width;
+  const H = CANVAS_H;
+  const plotW = W - LABEL_W - 6;
+  const vS = STATE.viewStartMs;
+  const vE = STATE.viewEndMs;
+  const vSpan = Math.max(1e-6, vE - vS);
+  const xOf = (ms) => LABEL_W + ((ms - vS) / vSpan) * plotW;
+
+  document.getElementById("zoom-readout").textContent =
+    `[${fmtMs(vS)} .. ${fmtMs(vE)}]  Span: ${fmtMs(vSpan)}`;
+
+  STATE.hitBoxes = [];
+
+  // Flat dark graphite background
+  ctx.fillStyle = "#161616";
+  ctx.fillRect(0, 0, W, H);
+
+  // Left row tree header + alternating lane strips
+  for (let i = 0; i < LANES.length; i++) {
+    const ln = LANES[i];
+    ctx.fillStyle = i % 2 === 0 ? "#1b1b1b" : "#171717";
+    ctx.fillRect(LABEL_W, ln.y, plotW + 6, ln.h);
+
+    ctx.fillStyle = "#232323";
+    ctx.fillRect(0, ln.y, LABEL_W, ln.h);
+
+    ctx.strokeStyle = "#2e2e2e";
+    ctx.beginPath();
+    ctx.moveTo(0, ln.y + ln.h + 0.5);
+    ctx.lineTo(W, ln.y + ln.h + 0.5);
+    ctx.stroke();
+
+    // Group indicator bar on far left
+    const gCol = ln.group === "GPU" ? "#76b900" : ln.group === "CPU" ? "#4e8ca3" : ln.group === "HW" ? "#9a7bb8" : "#c78d2a";
+    ctx.fillStyle = gCol;
+    ctx.fillRect(0, ln.y, 3, ln.h);
+
+    ctx.font = "600 10px ui-monospace, monospace";
+    ctx.fillStyle = "#777";
+    ctx.fillText(ln.group, 9, ln.y + 13);
+
+    ctx.font = "600 11px -apple-system, sans-serif";
+    ctx.fillStyle = "#cccccc";
+    ctx.fillText(ln.label, 9, ln.y + Math.min(ln.h - 7, 27));
+  }
+
+  // Vertical divider between tree panel & timeline plot
+  ctx.strokeStyle = "#3e3e3e";
+  ctx.beginPath();
+  ctx.moveTo(LABEL_W + 0.5, 0);
+  ctx.lineTo(LABEL_W + 0.5, H);
+  ctx.stroke();
+
+  // Time Ruler
+  ctx.fillStyle = "#262626";
+  ctx.fillRect(0, 0, W, 25);
+  ctx.strokeStyle = "#3e3e3e";
+  ctx.beginPath();
+  ctx.moveTo(0, 25.5);
+  ctx.lineTo(W, 25.5);
+  ctx.stroke();
+
+  ctx.font = "600 10px ui-monospace, monospace";
+  ctx.fillStyle = "#888";
+  ctx.fillText("TRACKS", 10, 16);
+
+  const targetTicks = Math.max(4, Math.floor(plotW / 115));
+  const rawStep = vSpan / targetTicks;
+  const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+  const niceStep = [1, 2, 5, 10].find((m) => m * mag >= rawStep) * mag;
+  const firstTick = Math.ceil(vS / niceStep) * niceStep;
+
+  ctx.font = "500 10px ui-monospace, monospace";
+  for (let t = firstTick; t <= vE; t += niceStep) {
+    const x = Math.round(xOf(t)) + 0.5;
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
+    ctx.beginPath();
+    ctx.moveTo(x, 26);
+    ctx.lineTo(x, H);
+    ctx.stroke();
+
+    ctx.strokeStyle = "#555";
+    ctx.beginPath();
+    ctx.moveTo(x, 18);
+    ctx.lineTo(x, 25);
+    ctx.stroke();
+
+    ctx.fillStyle = "#9e9e9e";
+    ctx.fillText(fmtMs(t), x + 4, 15);
+  }
+
+  const tl = p.timeline;
+  const hl = (STATE.highlightKernel || "").toLowerCase();
+  const catF = STATE.categoryFilter;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(LABEL_W + 1, 26, plotW, H - 26);
+  ctx.clip();
+
+  // 1. NVTX / Bench Ranges
+  const rLane = LANES[0];
+  for (const r of tl.ranges || []) {
+    if (r.e < vS || r.s > vE) continue;
+    const x1 = xOf(r.s), x2 = xOf(r.e);
+    const w = Math.max(2, x2 - x1);
+    const col = r.cat === "prefill" ? "#c78d2a" : r.cat === "decode" ? "#5a9a4a" : "#5c859e";
+    ctx.fillStyle = col;
+    ctx.fillRect(x1, rLane.y + 4, w, rLane.h - 8);
+    if (w > 45) {
+      ctx.fillStyle = "#111";
+      ctx.font = "600 10px ui-monospace, monospace";
+      ctx.fillText(r.name.slice(0, Math.floor(w / 6.5)), x1 + 4, rLane.y + 17);
+    }
+    STATE.hitBoxes.push({ x: x1, y: rLane.y + 4, w, h: rLane.h - 8, kind: "range", data: r });
+  }
+
+  // 2. GPU Command Buffers (classic Nsight flat green/olive bars)
+  const cbLane = LANES[1];
+  for (const cb of tl.cb_bars || []) {
+    if (cb.gpu_s === null || cb.gpu_e === null) continue;
+    if (cb.gpu_e < vS || cb.gpu_s > vE) continue;
+    const x1 = xOf(cb.gpu_s), x2 = xOf(cb.gpu_e);
+    const w = Math.max(2, x2 - x1);
+    if (cb.commit !== null && cb.commit < cb.gpu_s) {
+      const xc = xOf(cb.commit);
+      ctx.strokeStyle = "rgba(180, 180, 180, 0.3)";
+      ctx.beginPath();
+      ctx.moveTo(xc, cbLane.y + cbLane.h / 2);
+      ctx.lineTo(x1, cbLane.y + cbLane.h / 2);
+      ctx.stroke();
+    }
+    ctx.fillStyle = cb.mtl4 ? "#7b5ea7" : "#4f7c26";
+    ctx.fillRect(x1, cbLane.y + 6, w, cbLane.h - 12);
+    ctx.strokeStyle = cb.mtl4 ? "#a88bd1" : "#76b900";
+    ctx.strokeRect(x1 + 0.5, cbLane.y + 6.5, Math.max(1, w - 1), cbLane.h - 13);
+    if (w > 40) {
+      ctx.fillStyle = "#f2f2f2";
+      ctx.font = "600 10px ui-monospace, monospace";
+      const lbl = `${cb.mtl4 ? "M4 " : ""}${cb.label} (${cb.disp_count}d)`;
+      ctx.fillText(lbl.slice(0, Math.floor((w - 6) / 6.2)), x1 + 4, cbLane.y + 24);
+    }
+    STATE.hitBoxes.push({ x: x1, y: cbLane.y + 6, w, h: cbLane.h - 12, kind: "cb", data: cb });
+  }
+
+  // 3. GPU Kernels / Compute & Blit Passes
+  const eLane = LANES[2];
+  for (const e of tl.enc_bars || []) {
+    if (e.e < vS || e.s > vE) continue;
+    const x1 = xOf(e.s), x2 = xOf(e.e);
+    const w = Math.max(1.5, x2 - x1);
+    const matchesHL =
+      (!hl && !catF) ||
+      (hl && (e.name.toLowerCase().includes(hl) || (e.kernels || []).some((k) => k.toLowerCase().includes(hl)))) ||
+      (catF && e.cat === catF);
+
+    ctx.fillStyle = catColor(e.cat, e.color);
+    ctx.globalAlpha = matchesHL ? 0.95 : 0.14;
+    ctx.fillRect(x1, eLane.y + 7, w, eLane.h - 14);
+    if (w > 3) {
+      ctx.strokeStyle = matchesHL && (hl || catF) ? "#ffffff" : "rgba(0,0,0,0.45)";
+      ctx.strokeRect(x1 + 0.5, eLane.y + 7.5, Math.max(1, w - 1), eLane.h - 15);
+    }
+    ctx.globalAlpha = 1;
+
+    if (w > 46 && matchesHL) {
+      ctx.fillStyle = "#f4f4f4";
+      ctx.font = "600 10.5px ui-monospace, monospace";
+      ctx.fillText(e.name.slice(0, Math.floor((w - 8) / 6.3)), x1 + 4, eLane.y + 34);
+      ctx.fillStyle = "rgba(240,240,240,0.75)";
+      ctx.font = "500 9.5px ui-monospace, monospace";
+      ctx.fillText(fmtUs(e.dur_us), x1 + 4, eLane.y + 50);
+    }
+    STATE.hitBoxes.push({ x: x1, y: eLane.y + 7, w: Math.max(3, w), h: eLane.h - 14, kind: "enc", data: e });
+  }
+
+  // 4. GPU Idle Bubbles
+  const bLane = LANES[3];
+  for (const b of tl.bubbles || []) {
+    if (b.end_ms < vS || b.start_ms > vE) continue;
+    const x1 = xOf(b.start_ms), x2 = xOf(b.end_ms);
+    const w = Math.max(2.5, x2 - x1);
+    ctx.fillStyle = b.cause === "cpu_starved" ? "#b33f3f" : "#b88225";
+    ctx.fillRect(x1, bLane.y + 5, w, bLane.h - 10);
+    if (w > 44) {
+      ctx.fillStyle = "#f5f5f5";
+      ctx.font = "600 10px ui-monospace, monospace";
+      ctx.fillText(fmtUs(b.dur_us), x1 + 4, bLane.y + 21);
+    }
+    STATE.hitBoxes.push({ x: x1, y: bLane.y + 5, w, h: bLane.h - 10, kind: "bubble", data: b });
+  }
+
+  // 5. CPU Encode & Sync Waits
+  const cLane = LANES[4];
+  for (const cb of tl.cb_bars || []) {
+    if (cb.cpu_s !== null && cb.commit !== null && cb.commit >= vS && cb.cpu_s <= vE) {
+      const x1 = xOf(cb.cpu_s), x2 = xOf(cb.commit);
+      const w = Math.max(1.5, x2 - x1);
+      ctx.fillStyle = "#4d7c8a";
+      ctx.fillRect(x1, cLane.y + 5, w, 13);
+      STATE.hitBoxes.push({ x: x1, y: cLane.y + 5, w: Math.max(3, w), h: 13, kind: "encode", data: cb });
+    }
+    if (cb.wait_s !== null && cb.wait_e !== null && cb.wait_e >= vS && cb.wait_s <= vE) {
+      const x1 = xOf(cb.wait_s), x2 = xOf(cb.wait_e);
+      const w = Math.max(2, x2 - x1);
+      ctx.fillStyle = "#c96f2d";
+      ctx.fillRect(x1, cLane.y + 22, w, 14);
+      STATE.hitBoxes.push({ x: x1, y: cLane.y + 22, w: Math.max(3, w), h: 14, kind: "sync", data: cb });
+    }
+  }
+
+  // 6. CPU Stack Samples
+  const sLane = LANES[5];
+  for (const sp of tl.stack_pts || []) {
+    if (sp.t < vS || sp.t > vE) continue;
+    const x = xOf(sp.t);
+    ctx.fillStyle = sp.in_bubble ? "#d45252" : "#5e97a8";
+    ctx.fillRect(x - 1.5, sLane.y + 6, 3, sLane.h - 12);
+    STATE.hitBoxes.push({ x: x - 3, y: sLane.y + 4, w: 6, h: sLane.h - 8, kind: "pystack", data: sp });
+  }
+
+  // 7. Live Metal VRAM MB (muted purple area) + HW GPU Util % (Nsight green line)
+  const vLane = LANES[6];
+  const vram = tl.vram_series || [];
+  const telem = tl.telem_series || [];
+  const maxVram = Math.max(1, ...vram.map((v) => v.mb));
+
+  // Horizontal 50% grid guide
+  ctx.strokeStyle = "rgba(255,255,255,0.05)";
+  ctx.beginPath();
+  ctx.moveTo(LABEL_W, vLane.y + vLane.h / 2);
+  ctx.lineTo(W, vLane.y + vLane.h / 2);
+  ctx.stroke();
+
+  if (vram.length > 0) {
+    ctx.beginPath();
+    let started = false;
+    let lastX = LABEL_W;
+    for (const pt of vram) {
+      if (pt.t < vS - vSpan * 0.1 || pt.t > vE + vSpan * 0.1) continue;
+      const x = xOf(pt.t);
+      const y = vLane.y + vLane.h - 8 - (pt.mb / maxVram) * (vLane.h - 24);
+      if (!started) {
+        ctx.moveTo(x, vLane.y + vLane.h - 8);
+        ctx.lineTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+      lastX = x;
+    }
+    if (started) {
+      ctx.lineTo(lastX, vLane.y + vLane.h - 8);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(140, 107, 177, 0.22)";
+      ctx.fill();
+      ctx.strokeStyle = "#9e7cc4";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.lineWidth = 1;
+    }
+  }
+
+  if (telem.length > 0) {
+    ctx.beginPath();
+    let started = false;
+    for (const pt of telem) {
+      if (pt.t < vS - vSpan * 0.1 || pt.t > vE + vSpan * 0.1) continue;
+      const x = xOf(pt.t);
+      const y = vLane.y + vLane.h - 8 - (Math.min(100, pt.dev_util) / 100) * (vLane.h - 24);
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
+    if (started) {
+      ctx.strokeStyle = "#76b900";
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.lineWidth = 1;
+    }
+  }
+
+  ctx.font = "500 10px ui-monospace, monospace";
+  ctx.fillStyle = "#b394d6";
+  ctx.fillText(`Peak VRAM: ${maxVram.toFixed(1)} MB`, LABEL_W + 8, vLane.y + 13);
+  if (telem.length > 0) {
+    ctx.fillStyle = "#8fd419";
+    ctx.fillText("IOKit HW Util (0-100%)", LABEL_W + 170, vLane.y + 13);
+  }
+
+  // Marks
+  for (const m of tl.marks || []) {
+    if (m.t < vS || m.t > vE) continue;
+    const x = xOf(m.t);
+    ctx.strokeStyle = m.name.includes("gputrace") ? "#d49b2a" : "rgba(118, 185, 0, 0.7)";
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x, 26);
+    ctx.lineTo(x, H);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Vertical cursor crosshair (classic Nsight hairline)
+  if (STATE.hoverX !== null && STATE.hoverX >= LABEL_W) {
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+    ctx.beginPath();
+    ctx.moveTo(Math.round(STATE.hoverX) + 0.5, 26);
+    ctx.lineTo(Math.round(STATE.hoverX) + 0.5, H);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function hitTest(mx, my) {
+  for (let i = STATE.hitBoxes.length - 1; i >= 0; i--) {
+    const b = STATE.hitBoxes[i];
+    if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) return b;
+  }
+  return null;
+}
+
+function formatItemSummary(hit) {
+  if (!hit) return "";
+  const d = hit.data;
+  if (hit.kind === "enc") {
+    const geom = d.grid ? `\nGrid: [${d.grid.join("×")}]  Threadgroup: [${d.tg.join("×")}]  Threads: ${fmtInt(d.threads)}` : "";
+    const mb = d.bytes ? `  Bound: ${(d.bytes / (1024 * 1024)).toFixed(2)} MB` : "";
+    const extra = d.n_disp > 1 ? `\nBatched (${d.n_disp}): ${(d.kernels || []).slice(0, 6).join(", ")}` : "";
+    return `[${d.cat}] ${d.name}\nGPU Duration: ${fmtUs(d.dur_us)} (${d.exact ? "HW counter exact" : "pass"})  CB #${d.cb_id}${geom}${mb}${extra}`;
+  }
+  if (hit.kind === "cb") {
+    const dur = (d.gpu_e - d.gpu_s) * 1000;
+    const qLat = d.commit !== null ? (d.gpu_s - d.commit) * 1000 : 0;
+    const ns = d.native_stack && d.native_stack.length ? `\nNative commit callsite: ${d.native_stack.slice(0, 3).join(" <- ")}` : "";
+    return `${d.mtl4 ? "[Metal 4] " : ""}CommandBuffer ${d.label} (PID ${d.pid}, Q#${d.qid})\nGPU: ${fmtUs(dur)}  Encoders: ${d.enc_count}  Dispatches: ${d.disp_count}  Queue Latency: ${fmtUs(qLat)}${ns}`;
+  }
+  if (hit.kind === "bubble") {
+    let stackStr = "";
+    if (d.py_stacks && d.py_stacks.length) {
+      stackStr = `\nPython stack during bubble:\n  > ${d.py_stacks[0].slice(0, 5).join("\n  < ")}`;
+    } else if (d.native_stack && d.native_stack.length) {
+      stackStr = `\nNative commit callsite:\n  > ${d.native_stack.slice(0, 4).join("\n  < ")}`;
+    }
+    return `GPU IDLE BUBBLE [${d.cause === "cpu_starved" ? "CPU-STARVED" : "DRIVER/QUEUE GAP"}]\nDuration: ${fmtUs(d.dur_us)}  CPU Commit Delay: ${fmtUs(d.cpu_delay_us)}  CB #${d.prev_cb_id} -> #${d.next_cb_id}${stackStr}`;
+  }
+  if (hit.kind === "pystack") {
+    return `CPU Stack Sample @ ${fmtMs(d.t)} [${d.in_bubble ? "INSIDE GPU IDLE BUBBLE" : "GPU ACTIVE"}]\n  > ${(d.frames || []).slice(0, 7).join("\n  < ")}`;
+  }
+  if (hit.kind === "encode") {
+    return `CPU Encode ${d.label}  Duration: ${fmtUs((d.commit - d.cpu_s) * 1000)}  Dispatches: ${d.disp_count}`;
+  }
+  if (hit.kind === "sync") {
+    return `CPU Sync Stall (waitUntil${d.wait_kind || "Completed"}) on ${d.label}  Blocked: ${fmtUs((d.wait_e - d.wait_s) * 1000)}`;
+  }
+  if (hit.kind === "range") {
+    return `Range [${d.cat}]: ${d.name}  Duration: ${fmtMs(d.e - d.s)}`;
+  }
+  return "";
+}
+
+function bindControls() {
+  const canvas = document.getElementById("timeline-canvas");
+  const tooltip = document.getElementById("tl-tooltip");
+  const inspector = document.getElementById("inspector-bar");
+
+  for (const btn of document.querySelectorAll(".dock-tab")) {
+    btn.addEventListener("click", () => switchDock(btn.dataset.dock));
+  }
+
+  canvas.addEventListener("wheel", (ev) => {
+    ev.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const mx = ev.clientX - rect.left;
+    const plotW = rect.width - LABEL_W - 6;
+    const frac = Math.min(1, Math.max(0, (mx - LABEL_W) / plotW));
+    const span = STATE.viewEndMs - STATE.viewStartMs;
+    const cursorT = STATE.viewStartMs + frac * span;
+    const zoom = ev.deltaY > 0 ? 1.25 : 0.8;
+    const p = activePayload();
+    const newSpan = Math.min(p.timeline.span_ms, Math.max(0.005, span * zoom));
+    let ns = cursorT - frac * newSpan;
+    let ne = ns + newSpan;
+    if (ns < 0) { ne -= ns; ns = 0; }
+    if (ne > p.timeline.span_ms) { ns = Math.max(0, ns - (ne - p.timeline.span_ms)); ne = p.timeline.span_ms; }
+    STATE.viewStartMs = ns;
+    STATE.viewEndMs = ne;
+    drawTimeline();
+  }, { passive: false });
+
+  canvas.addEventListener("mousedown", (ev) => {
+    STATE.dragging = true;
+    canvas.classList.add("dragging");
+    STATE.dragStartX = ev.clientX;
+    STATE.dragStartViewS = STATE.viewStartMs;
+    STATE.dragStartViewE = STATE.viewEndMs;
+  });
+
+  window.addEventListener("mouseup", () => {
+    STATE.dragging = false;
+    canvas.classList.remove("dragging");
+  });
+
+  canvas.addEventListener("mousemove", (ev) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = ev.clientX - rect.left;
+    const my = ev.clientY - rect.top;
+    STATE.hoverX = mx;
+
+    if (STATE.dragging) {
+      const plotW = rect.width - LABEL_W - 6;
+      const dx = ev.clientX - STATE.dragStartX;
+      const span = STATE.dragStartViewE - STATE.dragStartViewS;
+      const shift = -(dx / plotW) * span;
+      const p = activePayload();
+      let ns = STATE.dragStartViewS + shift;
+      let ne = STATE.dragStartViewE + shift;
+      if (ns < 0) { ne -= ns; ns = 0; }
+      if (ne > p.timeline.span_ms) { ns -= ne - p.timeline.span_ms; ne = p.timeline.span_ms; }
+      STATE.viewStartMs = Math.max(0, ns);
+      STATE.viewEndMs = Math.min(p.timeline.span_ms, ne);
+      tooltip.classList.add("hidden");
+      drawTimeline();
+      return;
+    }
+
+    drawTimeline();
+    const hit = hitTest(mx, my);
+    if (hit) {
+      tooltip.textContent = formatItemSummary(hit);
+      tooltip.classList.remove("hidden");
+      const tx = Math.min(rect.width - 360, mx + 14);
+      const ty = Math.max(8, my - 10);
+      tooltip.style.left = `${Math.max(8, tx)}px`;
+      tooltip.style.top = `${ty}px`;
+    } else {
+      tooltip.classList.add("hidden");
+    }
+  });
+
+  canvas.addEventListener("mouseleave", () => {
+    STATE.hoverX = null;
+    tooltip.classList.add("hidden");
+    drawTimeline();
+  });
+
+  canvas.addEventListener("click", (ev) => {
+    const rect = canvas.getBoundingClientRect();
+    const hit = hitTest(ev.clientX - rect.left, ev.clientY - rect.top);
+    if (hit) {
+      inspector.textContent = formatItemSummary(hit);
+    }
+  });
+
+  document.getElementById("btn-reset-zoom").addEventListener("click", () => {
+    resetZoom();
+    drawTimeline();
+  });
+
+  document.getElementById("btn-zoom-bubble").addEventListener("click", () => {
+    const p = activePayload();
+    const b = (p.timeline.bubbles || [])[0];
+    if (!b) return;
+    const pad = Math.max(0.2, (b.end_ms - b.start_ms) * 2.5);
+    STATE.viewStartMs = Math.max(0, b.start_ms - pad);
+    STATE.viewEndMs = Math.min(p.timeline.span_ms, b.end_ms + pad);
+    drawTimeline();
+    inspector.textContent = formatItemSummary({ kind: "bubble", data: b });
+  });
+
+  document.getElementById("tl-search").addEventListener("input", (ev) => {
+    STATE.highlightKernel = ev.target.value.trim();
+    drawTimeline();
+  });
+
+  document.getElementById("kernel-filter").addEventListener("input", () => {
+    renderKernelTable(activePayload());
+  });
+
+  document.getElementById("btn-clear-filter").addEventListener("click", () => {
+    STATE.highlightKernel = "";
+    STATE.categoryFilter = "";
+    document.getElementById("kernel-filter").value = "";
+    document.getElementById("tl-search").value = "";
+    renderCategories(activePayload());
+    renderKernelTable(activePayload());
+    drawTimeline();
+  });
+
+  for (const th of document.querySelectorAll("#kernel-table th[data-sort]")) {
+    th.addEventListener("click", () => {
+      const k = th.dataset.sort;
+      if (STATE.sortKey === k) STATE.sortAsc = !STATE.sortAsc;
+      else {
+        STATE.sortKey = k;
+        STATE.sortAsc = k === "name" || k === "category";
+      }
+      for (const h of document.querySelectorAll("#kernel-table th")) h.classList.remove("active-sort");
+      th.classList.add("active-sort");
+      renderKernelTable(activePayload());
+    });
+  }
+
+  window.addEventListener("resize", () => {
+    if (STATE.activeView !== "diff") drawTimeline();
+  });
+}
+
+/* ============================================================================
+ * Side-by-Side Diff View
+ * ============================================================================ */
+
+function renderDiffView() {
+  const d = STATE.data.diff;
+  const oa = STATE.data.trace_a.analysis.overview;
+  const ob = STATE.data.trace_b.analysis.overview;
+
+  document.getElementById("diff-title").textContent = `HEAD-TO-HEAD COMPARISON: ${d.name_a}  VS  ${d.name_b}`;
+  document.getElementById("diff-takeaways").innerHTML = (d.takeaways || [])
+    .map((t) => `<div class="takeaway-item">${esc(t)}</div>`)
+    .join("");
+
+  const maxSpan = Math.max(0.01, oa.gpu_span_ms, ob.gpu_span_ms);
+  const barRow = (name, ov) => {
+    const actW = (ov.gpu_active_ms / maxSpan) * 100;
+    const cpuW = (ov.cpu_starved_ms / maxSpan) * 100;
+    const drvW = (ov.driver_gap_ms / maxSpan) * 100;
+    return `
+      <div class="diff-bar-row">
+        <div style="font-weight:700;font-family:var(--mono)">${esc(name)}</div>
+        <div class="diff-bar-track" title="Active: ${fmtMs(ov.gpu_active_ms)} | CPU-Starved: ${fmtMs(ov.cpu_starved_ms)} | Driver: ${fmtMs(ov.driver_gap_ms)}">
+          <div style="width:${actW}%;background:#76b900"></div>
+          <div style="width:${cpuW}%;background:#c04b4b"></div>
+          <div style="width:${drvW}%;background:#c78d2a"></div>
+        </div>
+        <div style="font-family:var(--mono);font-size:11px;text-align:right">${fmtMs(ov.gpu_span_ms)} (${ov.gpu_util_span_pct.toFixed(0)}% GPU)</div>
+      </div>`;
+  };
+  document.getElementById("diff-util-bars").innerHTML =
+    barRow(d.name_a, oa) +
+    barRow(d.name_b, ob) +
+    `<div class="mono-dim" style="margin-top:3px"><span style="color:#76b900">■</span> GPU Active &nbsp; <span style="color:#c04b4b">■</span> CPU-Starved Idle Bubble &nbsp; <span style="color:#c78d2a">■</span> Driver / Queue Gap</div>`;
+
+  const mt = document.getElementById("diff-metrics-table");
+  mt.innerHTML = `
+    <thead>
+      <tr><th>Metric</th><th class="num">${esc(d.name_a)}</th><th class="num">${esc(d.name_b)}</th><th class="num">Delta (A-B)</th><th class="num">A / B</th></tr>
+    </thead>
+    <tbody>
+      ${d.metrics
+        .map((m) => {
+          const r = m.ratio_a_over_b !== null ? m.ratio_a_over_b.toFixed(2) + "x" : "—";
+          let clsA = "", clsB = "";
+          if (m.better === "lower" && m.a !== m.b) {
+            clsA = m.a < m.b ? "win" : "lose";
+            clsB = m.b < m.a ? "win" : "lose";
+          } else if (m.better === "higher" && m.a !== m.b) {
+            clsA = m.a > m.b ? "win" : "lose";
+            clsB = m.b > m.a ? "win" : "lose";
+          }
+          return `
+          <tr>
+            <td>${esc(m.metric)}</td>
+            <td class="num ${clsA}">${m.a.toFixed(2)}</td>
+            <td class="num ${clsB}">${m.b.toFixed(2)}</td>
+            <td class="num">${m.delta >= 0 ? "+" : ""}${m.delta.toFixed(2)}</td>
+            <td class="num">${r}</td>
+          </tr>`;
+        })
+        .join("")}
+    </tbody>`;
+
+  const maxCat = Math.max(0.01, ...d.categories.map((c) => Math.max(c.a_ms, c.b_ms)));
+  document.getElementById("diff-cat-chart").innerHTML = d.categories
+    .slice(0, 8)
+    .map((c) => {
+      const col = catColor(c.category, c.color);
+      return `
+    <div class="diff-cat-row">
+      <div><span class="swatch" style="background:${col}"></span> ${esc(c.category)}</div>
+      <div style="display:flex;flex-direction:column;gap:2px">
+        <div style="height:7px;width:${Math.max(1, (c.a_ms / maxCat) * 100)}%;background:${col}" title="A: ${c.a_ms.toFixed(2)} ms"></div>
+        <div style="height:7px;width:${Math.max(1, (c.b_ms / maxCat) * 100)}%;background:${col};opacity:0.42" title="B: ${c.b_ms.toFixed(2)} ms"></div>
+      </div>
+      <div style="font-family:var(--mono);text-align:right">${c.a_ms.toFixed(2)} / ${c.b_ms.toFixed(2)} ms</div>
+    </div>`;
+    })
+    .join("");
+
+  document.getElementById("diff-cat-table").innerHTML = `
+    <thead>
+      <tr><th>Category</th><th class="num">A (ms)</th><th class="num">B (ms)</th><th class="num">Delta (ms)</th><th class="num">A Calls</th><th class="num">B Calls</th></tr>
+    </thead>
+    <tbody>
+      ${d.categories
+        .map((c) => {
+          const col = catColor(c.category, c.color);
+          return `
+        <tr>
+          <td><span class="cat-tag"><span class="swatch" style="background:${col}"></span>${esc(c.category)}</span></td>
+          <td class="num">${c.a_ms.toFixed(3)}</td>
+          <td class="num">${c.b_ms.toFixed(3)}</td>
+          <td class="num">${c.delta_ms >= 0 ? "+" : ""}${c.delta_ms.toFixed(3)}</td>
+          <td class="num">${fmtInt(c.a_calls)}</td>
+          <td class="num">${fmtInt(c.b_calls)}</td>
+        </tr>`;
+        })
+        .join("")}
+    </tbody>`;
+}
+
+init();

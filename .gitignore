@@ -1,0 +1,21 @@
+# Compiled native artifacts
+native/*.dylib
+native/msight_demo
+
+# Captured traces & Xcode bundles
+traces/
+*.gputrace/
+*.trace/
+*.jsonl
+*.perfetto.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+
+# macOS
+.DS_Store

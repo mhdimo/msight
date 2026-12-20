@@ -1,0 +1,691 @@
+"""Command-line interface for msight (Nsight-style profiler for Apple Silicon Metal)."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import ctypes
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from typing import Any
+
+from .analyzer import analyze_trace, diff_traces
+from .banner import print_banner, render_pipeline_bar
+from .server import serve_ui
+from .telemetry import TELEMETRY_DYLIB, TelemetrySampler
+from .trace import export_perfetto, import_xctrace, load_trace
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DYLIB_PATH = os.path.join(PROJECT_ROOT, "native", "libmsight.dylib")
+DEMO_BIN_PATH = os.path.join(PROJECT_ROOT, "native", "msight_demo")
+PY_INJECT_DIR = os.path.join(PROJECT_ROOT, "msight", "py_inject")
+
+_libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+_libc.clock_gettime_nsec_np.argtypes = [ctypes.c_int]
+_libc.clock_gettime_nsec_np.restype = ctypes.c_uint64
+_CLOCK_UPTIME_RAW = 8
+
+
+def clock_uptime_ns() -> int:
+    return int(_libc.clock_gettime_nsec_np(_CLOCK_UPTIME_RAW))
+
+
+def ensure_native_built(force: bool = False) -> str:
+    src1 = os.path.join(PROJECT_ROOT, "native", "msight_interpose.m")
+    src2 = os.path.join(PROJECT_ROOT, "native", "msight_telemetry.m")
+    src3 = os.path.join(PROJECT_ROOT, "native", "msight_demo.m")
+    needs = (
+        force
+        or not os.path.isfile(DYLIB_PATH)
+        or not os.path.isfile(TELEMETRY_DYLIB)
+        or not os.path.isfile(DEMO_BIN_PATH)
+        or os.path.getmtime(src1) > os.path.getmtime(DYLIB_PATH)
+        or os.path.getmtime(src2) > os.path.getmtime(TELEMETRY_DYLIB)
+        or os.path.getmtime(src3) > os.path.getmtime(DEMO_BIN_PATH)
+    )
+    if needs:
+        print("[msight] Building native Metal interposer, telemetry & demo binaries...", file=sys.stderr)
+        subprocess.run(["make", "-C", PROJECT_ROOT], check=True)
+    return DYLIB_PATH
+
+
+def _control_file_for_trace(trace_dir: str) -> str:
+    return os.path.join(os.path.abspath(trace_dir), ".msight_control")
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    path = ensure_native_built(force=True)
+    print(f"[msight] Built {path} and {TELEMETRY_DYLIB}")
+    return 0
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("Error: no target command provided after `--`.", file=sys.stderr)
+        return 2
+
+    out_dir = os.path.abspath(args.output)
+    if os.path.exists(out_dir) and not args.append:
+        shutil.rmtree(out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+
+    if args.backend == "xctrace":
+        trace_file = os.path.join(out_dir, "capture.trace")
+        xc_cmd = [
+            "xcrun",
+            "xctrace",
+            "record",
+            "--template",
+            "Metal System Trace",
+            "--output",
+            trace_file,
+        ]
+        if args.duration:
+            xc_cmd += ["--time-limit", f"{int(args.duration)}s"]
+        xc_cmd += ["--launch", "--"] + cmd
+        print(f"[msight] Recording via xctrace Metal System Trace -> {out_dir}", file=sys.stderr)
+        proc = subprocess.run(xc_cmd)
+        if os.path.exists(trace_file):
+            import_xctrace(trace_file, out_dir, tag=args.tag)
+            print(f"[msight] Imported xctrace capture into {out_dir}", file=sys.stderr)
+        return proc.returncode
+
+    dylib = ensure_native_built()
+    ctrl_file = _control_file_for_trace(out_dir)
+    with open(ctrl_file, "w", encoding="utf-8") as f:
+        f.write("0\n" if args.paused else "1\n")
+
+    env = os.environ.copy()
+    existing_dyld = env.get("DYLD_INSERT_LIBRARIES", "")
+    env["DYLD_INSERT_LIBRARIES"] = f"{dylib}:{existing_dyld}" if existing_dyld else dylib
+    env["MSIGHT_OUT_DIR"] = out_dir
+    env["MSIGHT_CONTROL_FILE"] = ctrl_file
+    env["MSIGHT_START_PAUSED"] = "1" if args.paused else "0"
+    env["MSIGHT_PER_DISPATCH"] = "1" if args.per_dispatch else "0"
+    env["MSIGHT_TRACK_BUFFERS"] = "0" if args.no_buffers else "1"
+    env["MSIGHT_NATIVE_STACKS"] = "1" if args.native_stacks else "0"
+    if args.tag:
+        env["MSIGHT_PROCESS_TAG"] = args.tag
+
+    # Synchronized Python CPU call-stack sampler (for GPU idle bubble attribution!)
+    if not args.no_py_stacks:
+        env["MSIGHT_PY_STACKS"] = "1"
+        env["MSIGHT_STACK_HZ"] = str(args.stack_hz)
+        existing_py = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{PY_INJECT_DIR}:{existing_py}" if existing_py else PY_INJECT_DIR
+
+    # One-command Xcode .gputrace capture via MTLCaptureManager
+    if args.gputrace:
+        gt_path = os.path.abspath(args.gputrace)
+        if not gt_path.endswith(".gputrace"):
+            gt_path += ".gputrace"
+        if os.path.exists(gt_path):
+            shutil.rmtree(gt_path) if os.path.isdir(gt_path) else os.remove(gt_path)
+        env["METAL_CAPTURE_ENABLED"] = "1"
+        env["MSIGHT_GPUTRACE_OUT"] = gt_path
+        env["MSIGHT_GPUTRACE_SKIP_CBS"] = str(args.gputrace_skip)
+        env["MSIGHT_GPUTRACE_COUNT_CBS"] = str(args.gputrace_count)
+
+    mode_str = "per-dispatch (Nsight Compute)" if args.per_dispatch else "timeline (Nsight Systems)"
+    extras = []
+    if not args.no_py_stacks:
+        extras.append(f"py-stacks@{int(args.stack_hz)}Hz")
+    if args.native_stacks:
+        extras.append("native-stacks")
+    if not args.no_telemetry:
+        extras.append("hw-telemetry")
+    if args.gputrace:
+        extras.append(f"gputrace={os.path.basename(args.gputrace)}")
+    extra_str = f" + [{', '.join(extras)}]" if extras else ""
+
+    print(f"[msight] Recording [{mode_str}]{extra_str} -> {out_dir}", file=sys.stderr)
+    if args.paused:
+        print(
+            f"[msight] Capture started PAUSED. Use `msight start {out_dir}` / `msight stop {out_dir}` "
+            f"or `msight bench --trace {out_dir} ...` to capture only the inference window.",
+            file=sys.stderr,
+        )
+
+    proc = subprocess.Popen(cmd, env=env)
+
+    telem: TelemetrySampler | None = None
+    if not args.no_telemetry:
+        telem = TelemetrySampler(
+            out_dir=out_dir,
+            target_pid=proc.pid,
+            ctrl_file=ctrl_file,
+            start_paused=args.paused,
+            hz=20.0,
+        )
+        telem.start()
+
+    def forward_sig(signum: int, _frame: Any) -> None:
+        if proc.poll() is None:
+            proc.send_signal(signum)
+
+    signal.signal(signal.SIGINT, forward_sig)
+    signal.signal(signal.SIGTERM, forward_sig)
+
+    try:
+        if args.duration:
+            try:
+                rc = proc.wait(timeout=args.duration)
+            except subprocess.TimeoutExpired:
+                print(f"[msight] Duration {args.duration}s reached; stopping target...", file=sys.stderr)
+                proc.send_signal(signal.SIGINT)
+                try:
+                    rc = proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    rc = proc.wait(timeout=5)
+        else:
+            rc = proc.wait()
+    except KeyboardInterrupt:
+        rc = proc.wait()
+    finally:
+        if telem is not None:
+            telem.stop()
+
+    print(f"[msight] Trace saved to {out_dir}", file=sys.stderr)
+    if args.summary:
+        try:
+            _print_summary(out_dir, top_k=15)
+        except Exception as exc:
+            print(f"[msight] Could not summarize trace: {exc}", file=sys.stderr)
+    return rc
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    cf = _control_file_for_trace(args.trace)
+    os.makedirs(os.path.dirname(cf), exist_ok=True)
+    with open(cf, "w", encoding="utf-8") as f:
+        f.write("1\n")
+    print(f"[msight] Capture ENABLED for {args.trace}")
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    cf = _control_file_for_trace(args.trace)
+    os.makedirs(os.path.dirname(cf), exist_ok=True)
+    with open(cf, "w", encoding="utf-8") as f:
+        f.write("0\n")
+    print(f"[msight] Capture PAUSED for {args.trace}")
+    return 0
+
+
+def _print_summary(trace_path: str, top_k: int = 20, as_json: bool = False) -> int:
+    bundle = load_trace(trace_path)
+    res = analyze_trace(bundle)
+    if as_json:
+        print(json.dumps(res, indent=2))
+        return 0
+
+    ov = res["overview"]
+    mtl_ver = "Metal 4 + Metal 3" if ov.get("mtl4_cb_count", 0) > 0 else "Metal 3"
+    cpu_starved_pct = (100.0 * ov["cpu_starved_ms"] / ov["gpu_span_ms"]) if ov["gpu_span_ms"] > 0 else 0.0
+    drv_gap_pct = max(0.0, 100.0 - ov["gpu_util_span_pct"] - cpu_starved_pct)
+    print("=" * 90)
+    print(f" msight Metal GPU Profile: {ov['name']}  ({ov['device']} | {mtl_ver})")
+    print(f" Mode: {'Per-Dispatch Hardware Timing' if ov['per_dispatch_mode'] else 'Timeline Pass Timing'} | "
+          f"HW Timestamps: {ov['has_hw_timestamps']} | Timing: {ov['timing_precision']}")
+    print("=" * 90)
+    print(render_pipeline_bar(ov["gpu_util_span_pct"], cpu_starved_pct, drv_gap_pct, stream=sys.stdout))
+
+    print("\n[1] GPU Utilization, Memory & Hardware Telemetry")
+    print(f"  GPU Span (first->last) : {ov['gpu_span_ms']:9.2f} ms   (Wall: {ov['wall_ms']:.2f} ms)")
+    print(f"  GPU Active Time        : {ov['gpu_active_ms']:9.2f} ms   ({ov['gpu_util_span_pct']:5.1f}% of GPU span)")
+    print(f"  GPU Idle Bubbles       : {ov['gpu_idle_ms']:9.2f} ms   ({100.0 - ov['gpu_util_span_pct']:5.1f}% idle)")
+    print(f"    ├─ CPU-Starved Gaps  : {ov['cpu_starved_ms']:9.2f} ms   (GPU idle waiting for next CPU commit)")
+    print(f"    └─ Driver/Queue Gaps : {ov['driver_gap_ms']:9.2f} ms   (committed in time, scheduler/switch gap)")
+    if ov.get("hw_dev_util_avg_pct") is not None:
+        print(f"  HW GPU Util (IOKit)    : avg {ov['hw_dev_util_avg_pct']:4.1f}% | peak {ov['hw_dev_util_peak_pct']:3d}% "
+              f"(Renderer avg {ov['hw_ren_util_avg_pct']:4.1f}%)")
+    print(f"  Command Buffers        : {ov['cb_count']:9d}      (avg {ov['cb_avg_us']:.1f} µs, p50 {ov['cb_p50_us']:.1f} µs, p95 {ov['cb_p95_us']:.1f} µs)")
+    print(f"  Kernel Dispatches      : {ov['dispatch_count']:9d}      ({ov['dispatches_per_cb']:.1f} dispatches/CB, {ov['dispatches_per_sec']:.0f} disp/s)")
+    print(f"  Submit->GPU Queue Lat  : {ov['queue_lat_avg_us']:9.1f} µs   (p95 {ov['queue_lat_p95_us']:.1f} µs)")
+    print(f"  Sync Waits (CPU block) : {ov['sync_wait_count']:9d}      ({ov['sync_wait_total_ms']:.2f} ms total, avg {ov['sync_wait_avg_us']:.1f} µs)")
+    print(f"  Idle Bubbles (>20 µs)  : {ov['bubble_count']:9d}      (p50 {ov['bubble_p50_us']:.1f} µs, p95 {ov['bubble_p95_us']:.1f} µs, max {ov['bubble_max_us']:.1f} µs)")
+    print(f"  Live Metal VRAM Peak   : {ov['peak_dev_alloc_mb']:9.1f} MB   (Process RSS peak: {ov['peak_rss_mb']:.1f} MB)")
+    print(f"  Buffer Alloc / Free    : {ov['alloc_count']:5d} / {ov['free_count']:<5d} ({ov['alloc_mb']:.1f} MB alloc, {ov['free_mb']:.1f} MB freed, {ov['allocs_per_sec']:.0f} allocs/s)")
+    print(f"  Blit Transfers         : {ov['blit_ops']:9d}      ({ov['blit_mb']:.2f} MB, {ov['blit_gpu_ms']:.2f} ms GPU)")
+
+    print("\n[2] Operator Category Breakdown")
+    print(f"  {'Category':<20} {'GPU ms':>10} {'% GPU':>8} {'Calls':>9} {'% Calls':>8} {'Bound GB':>10}")
+    print("  " + "-" * 71)
+    for c in res["categories"]:
+        print(
+            f"  {c['category']:<20} {c['total_ms']:10.3f} {c['pct_gpu']:7.1f}% "
+            f"{c['calls']:9d} {c['pct_calls']:7.1f}% {c['bound_gb']:10.2f}"
+        )
+
+    print(f"\n[3] Top {min(top_k, len(res['kernels']))} Hot Metal Kernels")
+    print(f"  {'Kernel':<40} {'Calls':>6} {'Total ms':>9} {'%GPU':>6} {'Avg µs':>8} {'SIMD%':>6} {'BW GB/s':>8}")
+    print("  " + "-" * 89)
+    for k in res["kernels"][:top_k]:
+        kname = k["name"] if len(k["name"]) <= 40 else k["name"][:37] + "..."
+        bw = f"{k['est_bw_gbs']:7.1f}" if k["est_bw_gbs"] is not None else "    n/a"
+        est_flag = "" if k["exact"] else "*"
+        print(
+            f"  {kname:<40} {k['calls']:6d} {k['total_ms']:8.3f}{est_flag:1s} {k['pct_gpu']:5.1f}% "
+            f"{k['avg_us']:8.1f} {k['simd_eff_pct']:5.0f}% {bw:>8}"
+        )
+    if any(not k["exact"] for k in res["kernels"][:top_k]):
+        print("  (* estimated from multi-dispatch encoder pass; re-run with `--per-dispatch` for exact per-kernel hardware timing)")
+
+    if res.get("bubble_hotspots"):
+        print(f"\n[4] CPU Call Stacks Inside GPU Idle Bubbles ({ov['pystack_bubble_samples']} idle samples / {ov['pystack_samples']} total)")
+        print(f"  {'Self %':>7} {'Incl %':>7} {'Samples':>8}  {'Python Frame (file:line func)'}")
+        print("  " + "-" * 84)
+        for h in res["bubble_hotspots"][:12]:
+            print(f"  {h['self_pct']:6.1f}% {h['incl_pct']:6.1f}% {h['self_samples']:8d}  {h['frame']}")
+
+    if res.get("native_hotspots"):
+        print("\n[4b] Native Commit Callsites After CPU-Starved Gaps")
+        for h in res["native_hotspots"][:8]:
+            print(f"  {h['pct']:6.1f}% ({h['count']:4d}x)  {h['frame']}")
+
+    print("\n[5] Automated Bottleneck Diagnostics")
+    for d in res["diagnostics"]:
+        tag = {"critical": "CRIT", "warning": "WARN", "info": "INFO"}.get(d["severity"], "INFO")
+        print(f"  [{tag}] {d['title']}  —  {d['metric']}")
+        print(f"         {d['detail']}")
+
+    print("")
+    return 0
+
+
+def cmd_summary(args: argparse.Namespace) -> int:
+    return _print_summary(args.trace, top_k=args.top, as_json=args.json)
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    ba = load_trace(args.trace_a)
+    bb = load_trace(args.trace_b)
+    aa = analyze_trace(ba)
+    ab = analyze_trace(bb)
+    diff = diff_traces(aa, ab)
+
+    if args.json:
+        print(json.dumps({"a": aa["overview"], "b": ab["overview"], "diff": diff}, indent=2))
+        return 0
+
+    na, nb = diff["name_a"], diff["name_b"]
+    print("=" * 94)
+    print(f" msight Head-to-Head Diff:  A = {na}   vs   B = {nb}")
+    print("=" * 94)
+
+    print(f"\n  {'Metric':<32} {na[:16]:>16} {nb[:16]:>16} {'Delta (A-B)':>14} {'A / B':>10}")
+    print("  " + "-" * 90)
+    for m in diff["metrics"]:
+        r = f"{m['ratio_a_over_b']:.2f}x" if m["ratio_a_over_b"] is not None else "n/a"
+        print(f"  {m['metric']:<32} {m['a']:16.2f} {m['b']:16.2f} {m['delta']:+14.2f} {r:>10}")
+
+    print(f"\n  {'Category':<20} {'A ms':>10} {'B ms':>10} {'Delta ms':>10} {'A calls':>9} {'B calls':>9}")
+    print("  " + "-" * 74)
+    for c in diff["categories"]:
+        print(
+            f"  {c['category']:<20} {c['a_ms']:10.3f} {c['b_ms']:10.3f} {c['delta_ms']:+10.3f} "
+            f"{c['a_calls']:9d} {c['b_calls']:9d}"
+        )
+
+    print("\n[Root-Cause Summary]")
+    for t in diff["takeaways"]:
+        print(f"  • {t}")
+    print("")
+    return 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    bundle = load_trace(args.trace)
+    export_perfetto(bundle, args.output)
+    print(f"[msight] Exported Perfetto / Chrome Trace JSON -> {args.output}")
+    return 0
+
+
+def cmd_import_xctrace(args: argparse.Namespace) -> int:
+    out = import_xctrace(args.input, args.output, tag=args.tag)
+    print(f"[msight] Imported xctrace trace -> {out}")
+    return 0
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    serve_ui(
+        trace_a_path=args.trace_a,
+        trace_b_path=args.trace_b,
+        host=args.host,
+        port=args.port,
+        open_browser=not args.no_open,
+    )
+    return 0
+
+
+def cmd_demo(args: argparse.Namespace) -> int:
+    """Run built-in native Metal A/B transformer-block demo (naive vs fused/pipelined)."""
+    ensure_native_built()
+    base_dir = os.path.abspath(args.output)
+    trace_a = os.path.join(base_dir, "demo_naive_unfused")
+    trace_b = os.path.join(base_dir, "demo_fused_pipelined")
+
+    print("[msight demo] Step 1/2: Profiling naive unfused + host-synced Metal decode loop...", file=sys.stderr)
+    rec_a = build_parser().parse_args([
+        "--no-banner",
+        "record",
+        "--per-dispatch",
+        "--no-py-stacks",
+        "--native-stacks",
+        "--tag",
+        "naive_unfused",
+        "-o",
+        trace_a,
+        "--",
+        DEMO_BIN_PATH,
+        "--steps",
+        str(args.steps),
+    ])
+    cmd_record(rec_a)
+
+    print("[msight demo] Step 2/2: Profiling fused + pipelined Metal decode loop...", file=sys.stderr)
+    rec_b = build_parser().parse_args([
+        "--no-banner",
+        "record",
+        "--per-dispatch",
+        "--no-py-stacks",
+        "--tag",
+        "fused_pipelined",
+        "-o",
+        trace_b,
+        "--",
+        DEMO_BIN_PATH,
+        "--pipelined",
+        "--steps",
+        str(args.steps),
+    ])
+    cmd_record(rec_b)
+
+    diff_args = build_parser().parse_args(["--no-banner", "diff", trace_a, trace_b])
+    cmd_diff(diff_args)
+
+    if args.ui:
+        serve_ui(trace_a, trace_b, host="127.0.0.1", port=args.port, open_browser=True)
+    else:
+        print(f"[msight demo] Launch interactive Nsight UI with:\n  ./bin/msight ui {trace_a} {trace_b}")
+    return 0
+
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _send_streaming_completion(
+    base_url: str,
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    req_idx: int,
+) -> dict[str, Any]:
+    url = base_url.rstrip("/") + "/v1/chat/completions"
+    payload = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "stream": True,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json", "Authorization": "Bearer EMPTY"},
+        method="POST",
+    )
+
+    t_start = clock_uptime_ns()
+    t_first: int | None = None
+    tokens = 0
+    with _NO_PROXY_OPENER.open(req, timeout=300) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="ignore").strip()
+            if not line.startswith("data:"):
+                continue
+            body = line[5:].strip()
+            if body == "[DONE]":
+                break
+            try:
+                chunk = json.loads(body)
+            except json.JSONDecodeError:
+                continue
+            choices = chunk.get("choices") or []
+            if choices:
+                delta = choices[0].get("delta") or {}
+                content = delta.get("content") or delta.get("reasoning_content")
+                if content:
+                    if t_first is None:
+                        t_first = clock_uptime_ns()
+                    tokens += 1
+    t_end = clock_uptime_ns()
+    return {
+        "req_idx": req_idx,
+        "start_ns": t_start,
+        "first_ns": t_first or t_end,
+        "end_ns": t_end,
+        "tokens": tokens,
+    }
+
+
+def _discover_model(base_url: str, wait_sec: float = 180.0) -> str:
+    url = base_url.rstrip("/") + "/v1/models"
+    deadline = time.monotonic() + max(1.0, wait_sec)
+    printed_wait = False
+    last_err: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            with _NO_PROXY_OPENER.open(url, timeout=3) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            models = data.get("data") or []
+            if not models:
+                raise RuntimeError(f"No models reported by {url}; specify --model explicitly.")
+            return str(models[0]["id"])
+        except Exception as exc:
+            last_err = exc
+            if not printed_wait:
+                print(f"[msight bench] Waiting for {url} to become ready (up to {int(wait_sec)}s)...", file=sys.stderr)
+                printed_wait = True
+            time.sleep(1.5)
+    raise RuntimeError(f"Timed out waiting for {url} after {int(wait_sec)}s (last error: {last_err})")
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    model = args.model or _discover_model(args.url)
+    prompt = args.prompt
+    if args.prompt_tokens and args.prompt_tokens > 0:
+        unit = "Explain how Apple Silicon unified memory and Metal compute shaders accelerate LLM inference. "
+        repeats = max(1, (args.prompt_tokens // 14))
+        prompt = (unit * repeats).strip()
+
+    print(f"[msight bench] Target: {args.url} | Model: {model} | Concurrency: {args.concurrency} | Max tokens: {args.max_tokens}")
+
+    if not args.no_warmup:
+        print("[msight bench] Running 1 warmup request (excluded from capture)...")
+        _send_streaming_completion(args.url, model, "Say hi.", 8, -1)
+
+    ctrl_file = _control_file_for_trace(args.trace) if args.trace else None
+    if ctrl_file:
+        with open(ctrl_file, "w", encoding="utf-8") as f:
+            f.write("1\n")
+        time.sleep(0.08)
+
+    bench_start = clock_uptime_ns()
+    results: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+        futs = [
+            pool.submit(_send_streaming_completion, args.url, model, prompt, args.max_tokens, i)
+            for i in range(args.requests)
+        ]
+        for fut in concurrent.futures.as_completed(futs):
+            results.append(fut.result())
+    bench_end = clock_uptime_ns()
+
+    if ctrl_file:
+        time.sleep(0.08)
+        with open(ctrl_file, "w", encoding="utf-8") as f:
+            f.write("0\n")
+
+        marker_file = os.path.join(os.path.abspath(args.trace), "bench_markers.jsonl")
+        with open(marker_file, "a", encoding="utf-8") as mf:
+            mf.write(json.dumps({
+                "t": "range",
+                "pid": 0,
+                "tid": 0,
+                "name": f"bench ({args.requests} reqs, c={args.concurrency})",
+                "cat": "bench",
+                "start_ns": bench_start,
+                "end_ns": bench_end,
+            }) + "\n")
+            for r in results:
+                mf.write(json.dumps({
+                    "t": "range",
+                    "pid": 0,
+                    "tid": r["req_idx"] + 1,
+                    "name": f"req#{r['req_idx']} prefill (TTFT)",
+                    "cat": "prefill",
+                    "start_ns": r["start_ns"],
+                    "end_ns": r["first_ns"],
+                }) + "\n")
+                mf.write(json.dumps({
+                    "t": "range",
+                    "pid": 0,
+                    "tid": r["req_idx"] + 1,
+                    "name": f"req#{r['req_idx']} decode ({r['tokens']} chunks)",
+                    "cat": "decode",
+                    "start_ns": r["first_ns"],
+                    "end_ns": r["end_ns"],
+                }) + "\n")
+
+    total_sec = (bench_end - bench_start) / 1e9
+    total_toks = sum(r["tokens"] for r in results)
+    ttfts_ms = [(r["first_ns"] - r["start_ns"]) / 1e6 for r in results]
+    decode_ms = [(r["end_ns"] - r["first_ns"]) / 1e6 for r in results]
+    avg_ttft = sum(ttfts_ms) / max(1, len(ttfts_ms))
+    avg_tpot = (sum(decode_ms) / max(1, total_toks - len(results))) if total_toks > len(results) else 0.0
+
+    print("\n[msight bench] Results")
+    print(f"  Wall Time        : {total_sec:.3f} s")
+    print(f"  Total Chunks     : {total_toks}")
+    print(f"  Aggregate Speed  : {total_toks / max(1e-6, total_sec):.2f} tok/s")
+    print(f"  Avg TTFT         : {avg_ttft:.1f} ms")
+    print(f"  Avg TPOT / ITL   : {avg_tpot:.2f} ms/tok")
+    if args.trace:
+        print(f"  Trace Markers    : saved to {args.trace}/bench_markers.jsonl")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="msight",
+        description="Nsight-style GPU Systems & Compute Profiler for Apple Silicon Metal",
+    )
+    p.add_argument("--no-banner", action="store_true", help="Suppress ASCII GPU banner")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    sp = sub.add_parser("build", help="Compile native Metal interposer & telemetry libraries")
+    sp.set_defaults(func=cmd_build)
+
+    sp = sub.add_parser("record", help="Profile a Metal process (or server) via DYLD interposition or xctrace")
+    sp.add_argument("-o", "--output", required=True, help="Output trace directory (e.g. traces/vllm)")
+    sp.add_argument("--per-dispatch", action="store_true", help="Nsight Compute mode: exact hardware GPU timing per kernel dispatch")
+    sp.add_argument("--paused", action="store_true", help="Start capture paused (skip model loading; enable via `msight start` or `msight bench`)")
+    sp.add_argument("--duration", type=float, default=None, help="Auto-stop target after N seconds")
+    sp.add_argument("--tag", default=None, help="Label for this engine/run (e.g. vllm-metal or splash)")
+    sp.add_argument("--no-buffers", action="store_true", help="Disable MTLBuffer allocation/free tracking")
+    sp.add_argument("--no-py-stacks", action="store_true", help="Disable synchronized Python call-stack sampling")
+    sp.add_argument("--stack-hz", type=float, default=250.0, help="Python stack sampling frequency in Hz (default 250)")
+    sp.add_argument("--native-stacks", action="store_true", help="Capture native C/C++/Rust backtraces on CPU-starved CB commits")
+    sp.add_argument("--no-telemetry", action="store_true", help="Disable unprivileged IOKit IOAccelerator GPU telemetry")
+    sp.add_argument("--gputrace", default=None, help="Trigger an Xcode .gputrace capture for private shader ALU/memory/occupancy counters")
+    sp.add_argument("--gputrace-skip", type=int, default=0, help="Skip N command buffers before starting .gputrace capture")
+    sp.add_argument("--gputrace-count", type=int, default=2, help="Number of command buffers to capture into .gputrace (default 2)")
+    sp.add_argument("--append", action="store_true", help="Append into existing output directory")
+    sp.add_argument("--backend", choices=["dyld", "xctrace"], default="dyld", help="Capture backend (dyld default; xctrace fallback for hardened binaries)")
+    sp.add_argument("--summary", action="store_true", help="Print summary automatically when target exits")
+    sp.add_argument("command", nargs=argparse.REMAINDER, help="Target command after `--`")
+    sp.set_defaults(func=cmd_record)
+
+    sp = sub.add_parser("start", help="Resume live capture for a paused `msight record` server")
+    sp.add_argument("trace", help="Trace directory passed to `msight record -o`")
+    sp.set_defaults(func=cmd_start)
+
+    sp = sub.add_parser("stop", help="Pause live capture for a running `msight record` server")
+    sp.add_argument("trace", help="Trace directory passed to `msight record -o`")
+    sp.set_defaults(func=cmd_stop)
+
+    sp = sub.add_parser("summary", help="Print Nsight-style GPU utilization, VRAM, bubble stacks, kernel table & diagnostics")
+    sp.add_argument("trace", help="Trace directory or .jsonl file")
+    sp.add_argument("--top", type=int, default=20, help="Number of hot kernels to display")
+    sp.add_argument("--json", action="store_true", help="Output raw JSON")
+    sp.set_defaults(func=cmd_summary)
+
+    sp = sub.add_parser("diff", help="Head-to-head comparison of two Metal traces (e.g. vllm-metal vs splash)")
+    sp.add_argument("trace_a", help="First trace (e.g. vllm-metal)")
+    sp.add_argument("trace_b", help="Second trace (e.g. splash)")
+    sp.add_argument("--json", action="store_true", help="Output raw JSON")
+    sp.set_defaults(func=cmd_diff)
+
+    sp = sub.add_parser("bench", help="Benchmark an OpenAI-compatible server while auto-capturing a clean GPU trace window")
+    sp.add_argument("--url", default="http://127.0.0.1:8000", help="Server base URL")
+    sp.add_argument("--model", default=None, help="Model ID (auto-detected via /v1/models if omitted)")
+    sp.add_argument("--trace", default=None, help="Trace directory to auto-start/stop capture and annotate with TTFT/decode ranges")
+    sp.add_argument("-c", "--concurrency", type=int, default=1, help="Concurrent requests")
+    sp.add_argument("-n", "--requests", type=int, default=1, help="Total requests to send")
+    sp.add_argument("--max-tokens", type=int, default=128, help="Max output tokens per request")
+    sp.add_argument("--prompt", default="Write a detailed explanation of continuous batching and paged attention on Apple Silicon GPUs.", help="Prompt text")
+    sp.add_argument("--prompt-tokens", type=int, default=0, help="Approximate prompt length in tokens (overrides --prompt)")
+    sp.add_argument("--no-warmup", action="store_true", help="Skip warmup request")
+    sp.set_defaults(func=cmd_bench)
+
+    sp = sub.add_parser("export", help="Export trace to Perfetto / Chrome Trace JSON")
+    sp.add_argument("trace", help="Input trace directory or .jsonl file")
+    sp.add_argument("-o", "--output", required=True, help="Output .json path")
+    sp.set_defaults(func=cmd_export)
+
+    sp = sub.add_parser("import-xctrace", help="Import an Xcode Instruments Metal System Trace (.trace) bundle")
+    sp.add_argument("input", help="Path to .trace bundle")
+    sp.add_argument("-o", "--output", required=True, help="Output msight trace directory")
+    sp.add_argument("--tag", default=None, help="Label for trace")
+    sp.set_defaults(func=cmd_import_xctrace)
+
+    sp = sub.add_parser("ui", help="Open interactive Nsight-style Web UI (single trace or side-by-side diff)")
+    sp.add_argument("trace_a", help="Primary trace directory")
+    sp.add_argument("trace_b", nargs="?", default=None, help="Optional second trace for side-by-side comparison")
+    sp.add_argument("--host", default="127.0.0.1")
+    sp.add_argument("--port", type=int, default=8765)
+    sp.add_argument("--no-open", action="store_true", help="Do not auto-open browser")
+    sp.set_defaults(func=cmd_ui)
+
+    sp = sub.add_parser("demo", help="Run built-in native Metal A/B benchmark (naive vs fused/pipelined) with zero model downloads")
+    sp.add_argument("-o", "--output", default="traces/demo", help="Output directory for demo traces")
+    sp.add_argument("--steps", type=int, default=16, help="Decode steps per run (default 16)")
+    sp.add_argument("--ui", action="store_true", help="Automatically launch the interactive Nsight Web UI after demo completes")
+    sp.add_argument("--port", type=int, default=8765)
+    sp.set_defaults(func=cmd_demo)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "no_banner", False) and not getattr(args, "json", False):
+        print_banner(stream=sys.stderr)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

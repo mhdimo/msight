@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>msight — Metal Systems &amp; Compute Profiler</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Nsight-style Workstation Menu / Toolbar -->
+  <header class="toolbar">
+    <div class="toolbar-left">
+      <div class="app-title">
+        <span class="app-mark">MSIGHT</span>
+        <span class="app-sep">/</span>
+        <span id="trace-title" class="trace-name">Loading…</span>
+      </div>
+      <span id="device-badge" class="meta-chip">—</span>
+      <span id="mode-badge" class="meta-chip meta-chip-hi">—</span>
+    </div>
+    <div class="toolbar-right">
+      <nav id="view-tabs" class="seg-tabs"></nav>
+    </div>
+  </header>
+
+  <!-- Compact Metric Summary Strip (Nsight Status Ribbon) -->
+  <section id="single-view" class="workspace">
+    <div id="kpi-strip" class="kpi-strip"></div>
+
+    <!-- Top Pane: Full-Width Nsight Timeline -->
+    <section class="pane timeline-pane">
+      <div class="pane-bar">
+        <div class="pane-bar-left">
+          <span class="pane-title">TIMELINE VIEW</span>
+          <span id="zoom-readout" class="mono-dim">Window: —</span>
+        </div>
+        <div class="pane-bar-right">
+          <input id="tl-search" class="tool-input" type="search" placeholder="Filter / highlight kernel…" />
+          <button id="btn-zoom-bubble" class="tool-btn">Jump to Worst Bubble</button>
+          <button id="btn-reset-zoom" class="tool-btn">Fit All (100%)</button>
+        </div>
+      </div>
+      <div class="timeline-wrap">
+        <canvas id="timeline-canvas"></canvas>
+        <div id="tl-tooltip" class="tooltip hidden"></div>
+      </div>
+      <div id="inspector-bar" class="inspector-bar">
+        <span class="mono-dim">Select any command buffer, kernel pass, idle bubble, or CPU stack sample on the timeline to inspect details.</span>
+      </div>
+    </section>
+
+    <!-- Bottom Dock: Nsight Tabbed Analysis Views -->
+    <section class="pane dock-pane">
+      <div class="dock-header">
+        <div class="dock-tabs" id="dock-tabs">
+          <button class="dock-tab active" data-dock="kernels">GPU Kernels (Compute Summary)</button>
+          <button class="dock-tab" data-dock="diagnostics">Diagnostics &amp; Bottlenecks</button>
+          <button class="dock-tab" data-dock="stacks">CPU Bubble Call Stacks</button>
+          <button class="dock-tab" data-dock="categories">Operator Breakdown</button>
+        </div>
+        <div class="dock-tools" id="kernel-tools">
+          <input id="kernel-filter" class="tool-input" type="search" placeholder="Filter kernel or category…" />
+          <button id="btn-clear-filter" class="tool-btn">Clear</button>
+        </div>
+      </div>
+
+      <!-- Dock 1: Kernels Table -->
+      <div id="dock-kernels" class="dock-body">
+        <div class="table-scroll">
+          <table id="kernel-table" class="ns-table">
+            <thead>
+              <tr>
+                <th data-sort="name">Kernel Name</th>
+                <th data-sort="category">Category</th>
+                <th data-sort="calls" class="num">Instances</th>
+                <th data-sort="total_ms" class="num active-sort">Total Time (ms)</th>
+                <th data-sort="pct_gpu" class="num">Time (%)</th>
+                <th data-sort="avg_us" class="num">Avg (µs)</th>
+                <th data-sort="p95_us" class="num">P95 (µs)</th>
+                <th data-sort="avg_threads" class="num">Avg Grid</th>
+                <th data-sort="simd_eff_pct" class="num">SIMD Eff</th>
+                <th data-sort="est_bw_gbs" class="num">Est. BW (GB/s)</th>
+              </tr>
+            </thead>
+            <tbody id="kernel-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Dock 2: Diagnostics -->
+      <div id="dock-diagnostics" class="dock-body hidden">
+        <div id="diagnostics-list" class="diag-list"></div>
+      </div>
+
+      <!-- Dock 3: CPU Bubble Stacks -->
+      <div id="dock-stacks" class="dock-body hidden">
+        <div id="stacks-meta" class="sub-bar"></div>
+        <div id="stacks-table-wrap" class="table-scroll"></div>
+      </div>
+
+      <!-- Dock 4: Operator Breakdown -->
+      <div id="dock-categories" class="dock-body hidden">
+        <div class="cat-pane">
+          <div id="cat-stacked-bar" class="stacked-bar"></div>
+          <div id="cat-table-wrap" class="table-scroll"></div>
+        </div>
+      </div>
+    </section>
+  </section>
+
+  <!-- Side-by-Side Diff View -->
+  <section id="diff-view" class="workspace hidden">
+    <section class="pane">
+      <div class="pane-bar">
+        <span id="diff-title" class="pane-title">HEAD-TO-HEAD COMPARISON</span>
+      </div>
+      <div class="diff-summary-wrap">
+        <div id="diff-takeaways" class="takeaways"></div>
+        <div id="diff-util-bars" class="diff-bars"></div>
+      </div>
+    </section>
+
+    <div class="diff-grid">
+      <section class="pane">
+        <div class="pane-bar"><span class="pane-title">PIPELINE &amp; UTILIZATION DELTAS</span></div>
+        <div class="table-scroll">
+          <table class="ns-table" id="diff-metrics-table"></table>
+        </div>
+      </section>
+
+      <section class="pane">
+        <div class="pane-bar"><span class="pane-title">OPERATOR CATEGORY DELTAS</span></div>
+        <div id="diff-cat-chart" class="diff-cat-chart"></div>
+        <div class="table-scroll">
+          <table class="ns-table" id="diff-cat-table"></table>
+        </div>
+      </section>
+    </div>
+  </section>
+
+  <script src="/app.js"></script>
+</body>
+</html>
